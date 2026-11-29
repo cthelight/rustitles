@@ -399,28 +399,6 @@ fn suffixed_path(path: &Path, suffix: &str, fallback_ext: &str) -> PathBuf {
     parent.join(format!("{stem}_{suffix}.{ext}"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tess_language_mapping() {
-        assert_eq!(tess_language_for("eng"), Some("eng"));
-        assert_eq!(tess_language_for("DEU"), Some("deu"));
-        assert_eq!(tess_language_for("fre"), Some("fra"));
-        assert_eq!(tess_language_for("zh"), Some("chi_sim"));
-        assert_eq!(tess_language_for("xx-unknown"), None);
-    }
-
-    #[test]
-    fn suffixed_path_inserts_before_extension() {
-        let p = suffixed_path(Path::new("/tmp/sub.srt"), "eng", "srt");
-        assert_eq!(p, PathBuf::from("/tmp/sub_eng.srt"));
-        let p = suffixed_path(Path::new("out"), "t5", "srt");
-        assert_eq!(p, PathBuf::from("out_t5.srt"));
-    }
-}
-
 fn print_tracks(input: &std::path::Path, tracks: &[TrackInfo]) {
     println!("PGS subtitle tracks in {}:", input.display());
     if tracks.is_empty() {
@@ -453,4 +431,26 @@ fn print_tracks(input: &std::path::Path, tracks: &[TrackInfo]) {
         );
     }
     let _ = std::io::stdout().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tess_language_mapping() {
+        assert_eq!(tess_language_for("eng"), Some("eng"));
+        assert_eq!(tess_language_for("DEU"), Some("deu"));
+        assert_eq!(tess_language_for("fre"), Some("fra"));
+        assert_eq!(tess_language_for("zh"), Some("chi_sim"));
+        assert_eq!(tess_language_for("xx-unknown"), None);
+    }
+
+    #[test]
+    fn suffixed_path_inserts_before_extension() {
+        let p = suffixed_path(Path::new("/tmp/sub.srt"), "eng", "srt");
+        assert_eq!(p, PathBuf::from("/tmp/sub_eng.srt"));
+        let p = suffixed_path(Path::new("out"), "t5", "srt");
+        assert_eq!(p, PathBuf::from("out_t5.srt"));
+    }
 }

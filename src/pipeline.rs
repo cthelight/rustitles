@@ -21,6 +21,16 @@ pub struct PipelineOptions {
     pub verbose: bool,
 }
 
+impl Default for PipelineOptions {
+    fn default() -> Self {
+        Self {
+            debug_dir: None,
+            batch_size: DEFAULT_BATCH,
+            verbose: false,
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct PipelineStats {
     /// Objects handed to the renderer (before any filtering).
@@ -269,4 +279,22 @@ fn save_prepared_png(path: impl AsRef<std::path::Path>, gray: &[u8], w: u32, h: 
         return;
     };
     let _ = image::DynamicImage::ImageLuma8(img).save(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_cache_miss_then_hit() {
+        let mut cache = OcrCache::default();
+        assert_eq!(cache.hits(), 0);
+        assert!(cache.get(&[1, 2, 3], 2, 1).is_none());
+        cache.insert(&[1, 2, 3], 2, 1, "abc".into(), 90.0);
+        let (text, confidence) = cache.get(&[1, 2, 3], 2, 1).expect("hit");
+        assert_eq!((text.as_str(), confidence), ("abc", 90.0));
+        assert_eq!(cache.hits(), 1);
+        // Same bytes, different size: a different key.
+        assert!(cache.get(&[1, 2, 3], 3, 1).is_none());
+    }
 }

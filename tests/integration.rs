@@ -92,17 +92,53 @@ fn render_synthetic_set() {
 
 #[test]
 fn render_palette_reused_across_sets() {
+    // Set 1 defines palette 1. Set 2 carries no PDS segment of its own —
+    // the common PGS case — and must render using the retained palette.
     let set1 = sample_set(1000.0);
     let mut renderer = Renderer::new();
     assert!(renderer.render(&set1, false).is_some());
 
-    // Second set reuses the palette (no PDS in set2's segments is fine —
-    // the renderer remembers it). Build a PCS-only set referencing object 10
-    // defined in set1: object missing here, so it renders empty, but the
-    // palette lookup path still works when the object is present.
-    let set2 = sample_set(2000.0);
+    let w: u16 = 16;
+    let h: u16 = 4;
+    let mut pixels = vec![0u8; (w * h) as usize];
+    for x in 2..14 {
+        pixels[x as usize] = 1; // top row
+    }
+    let obj = ObjectBitmap {
+        id: 11,
+        version: 0,
+        width: w,
+        height: h,
+        pixels,
+    };
+    let pcs = PcsData {
+        video_width: 1920,
+        video_height: 1080,
+        composition_number: 2,
+        composition_state: CompositionState::Normal,
+        palette_only: false,
+        palette_id: 1,
+        objects: vec![CompositionObject {
+            object_id: 11,
+            window_id: 0,
+            x: 50,
+            y: 700,
+            crop: None,
+        }],
+    };
+    let set2 = DisplaySetBuilder::new((2000.0 * 90.0) as u64)
+        .pcs(pcs)
+        .object(obj)
+        .build()
+        .expect("valid display set");
     let rendered = renderer.render(&set2, false).expect("renders");
     assert_eq!(rendered.objects.len(), 1);
+    let o = &rendered.objects[0];
+    assert_eq!((o.x, o.y), (50, 700));
+    // Palette reused from set1: index 1 maps to fully opaque, index 0 to
+    // transparent.
+    assert_eq!(o.ink[8], 255);
+    assert_eq!(o.ink[0], 0);
 }
 
 #[test]
