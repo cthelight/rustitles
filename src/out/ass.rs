@@ -1,0 +1,114 @@
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::Result;
+
+use crate::events::SubtitleEvent;
+
+pub fn format_ass_time(ms: f64) -> String {
+    let ms = ms.max(0.0).round() as u64;
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1000;
+    let cs = (ms % 1000) / 10;
+    format!("{h}:{m:02}:{s:02}.{cs:02}")
+}
+
+fn escape_ass(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\n' => out.push('\n'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn render_ass(events: &[SubtitleEvent], play_res: (u16, u16)) -> String {
+    let (rw, rh) = if play_res.0 == 0 || play_res.1 == 0 {
+        (1920, 1080)
+    } else {
+        play_res
+    };
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "[Script Info]\nTitle: Rustitles\nScriptType: v4.00+\nPlayResX: {rw}\nPlayResY: {rh}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
+    );
+    let _ = write!(
+        out,
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,5,10,10,10,1\n\n"
+    );
+    let _ = write!(
+        out,
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    );
+    for ev in events {
+        for o in ev.objects.iter().filter(|o| !o.text.trim().is_empty()) {
+            let fs = o.height.max(12) as u32;
+            let _ = writeln!(
+                out,
+                "Dialogue: 0,{},{},Default,,0,0,0,,{{\\fs{fs}\\pos({},{})}}{}",
+                format_ass_time(ev.start_ms),
+                format_ass_time(ev.end_ms),
+                o.x,
+                o.y,
+                escape_ass(o.text.trim())
+            );
+        }
+    }
+    out
+}
+
+pub fn write_ass(events: &[SubtitleEvent], play_res: (u16, u16), path: &Path) -> Result<usize> {
+    let content = render_ass(events, play_res);
+    std::fs::write(path, &content)?;
+    Ok(content.lines().count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::ObjectText;
+
+    fn ev(start: f64, end: f64, text: &str, x: u16, y: u16, h: u16) -> SubtitleEvent {
+        SubtitleEvent {
+            start_ms: start,
+            end_ms: end,
+            objects: vec![ObjectText {
+                text: text.into(),
+                x,
+                y,
+                width: 200,
+                height: h,
+                confidence: 100.0,
+            }],
+        }
+    }
+
+    #[test]
+    fn ass_time_format() {
+        assert_eq!(format_ass_time(0.0), "0:00:00.00");
+        assert_eq!(format_ass_time(3_661_500.0), "1:01:01.50");
+    }
+
+    #[test]
+    fn ass_golden() {
+        let ass = render_ass(&[ev(1000.0, 4000.0, "Hello", 100, 900, 40)], (1920, 1080));
+        assert!(ass.contains("PlayResX: 1920"));
+        assert!(ass.contains("PlayResY: 1080"));
+        assert!(ass.contains(
+            "Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,{\\fs40\\pos(100,900)}Hello"
+        ));
+    }
+
+    #[test]
+    fn ass_escapes_braces() {
+        let ass = render_ass(&[ev(0.0, 1000.0, "a{b}c\\d", 0, 0, 20)], (1920, 1080));
+        assert!(ass.contains("a\\{b\\}c\\\\d"));
+    }
+}
