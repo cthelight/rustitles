@@ -58,10 +58,6 @@ struct Cli {
     #[arg(long)]
     workers: Option<usize>,
 
-    /// Disable the OCR result cache
-    #[arg(long)]
-    no_cache: bool,
-
     /// Directory to dump rendered object PNGs for debugging
     #[arg(long)]
     debug_dir: Option<PathBuf>,
@@ -153,7 +149,6 @@ fn main() -> Result<()> {
     let mut engine = Engine::new(EngineConfig {
         language: cli.lang.clone(),
         workers,
-        use_cache: !cli.no_cache,
         tessdata: cli.tessdata.clone(),
     })
     .context("failed to initialize OCR engine")?;
@@ -286,10 +281,8 @@ fn main() -> Result<()> {
 
     let total_secs = t0.elapsed().as_secs_f64();
     eprintln!(
-        "Done: {total_frames} display sets -> {} cues in {total_secs:.1}s (OCR: {ocr_secs:.1}s on {ocr_frames} objects, {} cache hits / {} misses)",
-        events.len(),
-        engine.cache_hits,
-        engine.cache_misses
+        "Done: {total_frames} display sets -> {} cues in {total_secs:.1}s (OCR: {ocr_secs:.1}s on {ocr_frames} objects)",
+        events.len()
     );
     if cli.json {
         let stats = serde_json::json!({
@@ -304,8 +297,6 @@ fn main() -> Result<()> {
             "file_size_bytes": ex.file_size,
             "bytes_read": ex.bytes_read,
             "bytes_read_pct": read_pct,
-            "ocr_cache_hits": engine.cache_hits,
-            "ocr_cache_misses": engine.cache_misses,
             "output": out_path.display().to_string(),
             "format": cli.format.as_str(),
         });

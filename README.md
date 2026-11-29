@@ -14,8 +14,7 @@ parallel, and emits properly-timed text subtitles.
   reads **~0.06%** of the file (~42 MB) and produces the full 2-hour subtitle
   track in under a minute.
 - **Fast OCR.** Objects are preprocessed (bounding-box crop, upscale, pad) and
-  recognized in parallel across CPU cores with Tesseract. Results are cached,
-  so re-runs are near-instant.
+  recognized in parallel across CPU cores with Tesseract.
 
 ## Quick start
 
@@ -43,7 +42,6 @@ reading only 42.4 MB of the 73,246 MB file.
 | `--start MS` | Start time in milliseconds |
 | `--end MS` | End time in milliseconds (exclusive) |
 | `--workers N` | OCR worker threads (default: CPU count) |
-| `--no-cache` | Disable the OCR result cache |
 | `--min-confidence N` | Drop objects with confidence below N (0-100, default 0) |
 | `--debug-dir DIR` | Dump rendered object PNGs (+ `_ocr.png`) for debugging |
 | `--json` | Print I/O and OCR statistics as JSON |
@@ -55,8 +53,8 @@ reading only 42.4 MB of the 73,246 MB file.
 # Only the first 10 minutes, English, with stats:
 rustitles movie.mkv -t 5 --start 0 --end 600000 --json
 
-# German subtitles to ASS, 8 workers, no cache:
-rustitles movie.mkv -t 3 -l deu -f ass --workers 8 --no-cache
+# German subtitles to ASS with 8 workers:
+rustitles movie.mkv -t 3 -l deu -f ass --workers 8
 ```
 
 ## How it works
@@ -92,8 +90,6 @@ Key design points:
   opacity as the ink mask works for any subtitle color.
 - **Object-level OCR** (not whole-frame) — each glyph object is OCR'd
   independently, which is more robust than OCR'ing the whole subtitle window.
-- **Cache** keyed by a CRC-32 of `(language, size, bitmap)` under
-  `$XDG_CACHE_HOME/rustitles` (or `~/.cache/rustitles`).
 
 ### Tesseract data (tessdata)
 
@@ -131,9 +127,8 @@ src/
   extract.rs     track listing + cue-based extraction wrapper
   render.rs      PGS decode -> rendered objects + OCR preprocessing
   ocr/
-    mod.rs       OCR engine (cache + parallel thread pool)
+    mod.rs       OCR engine (parallel thread pool)
     tesseract.rs Tesseract backend + tessdata resolution
-  cache.rs       on-disk OCR result cache
   events.rs      event model: duration inference + merge/de-dup
   out/
     srt.rs       SRT writer
