@@ -39,9 +39,10 @@ struct Cli {
     #[arg(short, long, value_enum, default_value_t = Format::Srt)]
     format: Format,
 
-    /// Tesseract language code (e.g. eng, deu, fra)
-    #[arg(short, long, default_value = "eng")]
-    lang: String,
+    /// Tesseract language code (e.g. eng, deu, fra).
+    /// Default: auto-detect from the subtitle track's language.
+    #[arg(short, long)]
+    lang: Option<String>,
 
     /// Tesseract traineddata directory (default: auto)
     #[arg(long)]
@@ -142,12 +143,8 @@ fn main() -> Result<()> {
             .map(|n| n.get())
             .unwrap_or(4)
     });
-    let engine = Engine::new(EngineConfig {
-        language: cli.lang.clone(),
-        workers,
-        tessdata: cli.tessdata.clone(),
-    })
-    .context("failed to initialize OCR engine")?;
+    // One engine per resolved language (tracks may differ).
+    let mut engines: HashMap<String, Engine> = HashMap::new();
 
     let mut ocr_cache = OcrCache::default();
 
@@ -201,6 +198,7 @@ fn main() -> Result<()> {
     let mut sum_objects = 0usize;
     let mut sum_preproc = 0usize;
     let mut play_res: (u16, u16) = (1920, 1080);
+    let mut track_langs: Vec<String> = Vec::new();
 
     for tid in &track_order {
         let sets = &by_track[tid];
@@ -229,9 +227,45 @@ fn main() -> Result<()> {
             other => other.clone(),
         };
 
+        // Resolve this track's OCR language: explicit --lang wins, else
+        // the track's Matroska language mapped to a tesseract code.
+        let lang = match &cli.lang {
+            Some(l) => l.clone(),
+            None => {
+                let track_lang = tracks
+                    .iter()
+                    .find(|t| t.track_id == *tid)
+                    .and_then(|t| t.language.clone())
+                    .or_else(|| ex.language.clone());
+                match track_lang.as_deref().and_then(tess_language_for) {
+                    Some(l) => l.to_string(),
+                    None => {
+                        eprintln!(
+                            "warning: track {tid} language {:?} not supported by tesseract, using 'eng'",
+                            track_lang.as_deref().unwrap_or("(unknown)")
+                        );
+                        "eng".to_string()
+                    }
+                }
+            }
+        };
+        let engine = if engines.contains_key(&lang) {
+            engines.get(&lang).unwrap()
+        } else {
+            let e = Engine::new(EngineConfig {
+                language: lang.clone(),
+                workers,
+                tessdata: cli.tessdata.clone(),
+            })
+            .with_context(|| format!("failed to initialize OCR engine for language '{lang}'"))?;
+            engines.insert(lang.clone(), e);
+            engines.get(&lang).unwrap()
+        };
+        track_langs.push(lang);
+
         let hits_before = ocr_cache.hits();
         let processed = process_sets(
-            &engine,
+            engine,
             sets.iter().copied(),
             &mut ocr_cache,
             &PipelineOptions {
@@ -302,11 +336,46 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>(),
+            "track_languages": track_langs,
             "format": cli.format.as_str(),
         });
         println!("{}", serde_json::to_string_pretty(&stats)?);
     }
     Ok(())
+}
+
+/// Map a Matroska/BCP-47 language code to a Tesseract language code.
+fn tess_language_for(code: &str) -> Option<&'static str> {
+    match code.to_ascii_lowercase().as_str() {
+        "en" | "eng" | "english" => Some("eng"),
+        "de" | "deu" | "ger" | "deutsch" => Some("deu"),
+        "fr" | "fra" | "fre" | "francais" => Some("fra"),
+        "it" | "ita" => Some("ita"),
+        "es" | "spa" | "esp" => Some("spa"),
+        "pt" | "por" => Some("por"),
+        "nl" | "nld" | "dut" => Some("nld"),
+        "ru" | "rus" => Some("rus"),
+        "ja" | "jpn" => Some("jpn"),
+        "ko" | "kor" => Some("kor"),
+        "zh" | "chi" => Some("chi_sim"),
+        "sv" | "swe" => Some("swe"),
+        "pl" | "pol" => Some("pol"),
+        "tr" | "tur" => Some("tur"),
+        "el" | "ell" | "gre" => Some("ell"),
+        "cs" | "ces" | "cze" => Some("ces"),
+        "hu" | "hun" => Some("hun"),
+        "ro" | "ron" => Some("ron"),
+        "uk" | "ukr" => Some("ukr"),
+        "he" | "heb" => Some("heb"),
+        "ar" | "ara" => Some("ara"),
+        "th" | "tha" => Some("tha"),
+        "vi" | "vie" => Some("vie"),
+        "id" | "ind" => Some("ind"),
+        "fi" | "fin" => Some("fin"),
+        "da" | "dan" => Some("dan"),
+        "no" | "nor" => Some("nor"),
+        _ => None,
+    }
 }
 
 /// `dir/name.ext` with `_suffix` inserted before the extension
@@ -326,6 +395,28 @@ fn suffixed_path(path: &Path, suffix: &str, fallback_ext: &str) -> PathBuf {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     parent.join(format!("{stem}_{suffix}.{ext}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tess_language_mapping() {
+        assert_eq!(tess_language_for("eng"), Some("eng"));
+        assert_eq!(tess_language_for("DEU"), Some("deu"));
+        assert_eq!(tess_language_for("fre"), Some("fra"));
+        assert_eq!(tess_language_for("zh"), Some("chi_sim"));
+        assert_eq!(tess_language_for("xx-unknown"), None);
+    }
+
+    #[test]
+    fn suffixed_path_inserts_before_extension() {
+        let p = suffixed_path(Path::new("/tmp/sub.srt"), "eng", "srt");
+        assert_eq!(p, PathBuf::from("/tmp/sub_eng.srt"));
+        let p = suffixed_path(Path::new("out"), "t5", "srt");
+        assert_eq!(p, PathBuf::from("out_t5.srt"));
+    }
 }
 
 fn print_tracks(input: &std::path::Path, tracks: &[TrackInfo]) {
