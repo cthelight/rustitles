@@ -146,7 +146,7 @@ fn main() -> Result<()> {
             .map(|n| n.get())
             .unwrap_or(4)
     });
-    let mut engine = Engine::new(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         language: cli.lang.clone(),
         workers,
         tessdata: cli.tessdata.clone(),
@@ -217,7 +217,7 @@ fn main() -> Result<()> {
         }
 
         if pending.len() >= BATCH {
-            ocr_frames += flush_ocr(&mut engine, &mut frames, &pending)?;
+            ocr_frames += flush_ocr(&engine, &mut frames, &pending)?;
             pending.clear();
         }
 
@@ -236,7 +236,7 @@ fn main() -> Result<()> {
             last_report = Instant::now();
         }
     }
-    ocr_frames += flush_ocr(&mut engine, &mut frames, &pending)?;
+    ocr_frames += flush_ocr(&engine, &mut frames, &pending)?;
     pending.clear();
     let ocr_secs = t_ocr.elapsed().as_secs_f64();
 
@@ -305,7 +305,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn flush_ocr(engine: &mut Engine, frames: &mut [Frame], pending: &[PendingOcr]) -> Result<usize> {
+fn flush_ocr(engine: &Engine, frames: &mut [Frame], pending: &[PendingOcr]) -> Result<usize> {
     if pending.is_empty() {
         return Ok(0);
     }
@@ -317,7 +317,7 @@ fn flush_ocr(engine: &mut Engine, frames: &mut [Frame], pending: &[PendingOcr]) 
             height: p.gh,
         })
         .collect();
-    let outcomes = engine.recognize(&requests)?;
+    let outcomes = engine.collect(engine.submit(&requests)?)?;
     for (p, oc) in pending.iter().zip(outcomes) {
         frames[p.frame_idx].objects.push(ObjectText {
             text: oc.text,
