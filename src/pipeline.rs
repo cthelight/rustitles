@@ -1,0 +1,203 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use libpgs::pgs::DisplaySet;
+
+use crate::events::{Frame, ObjectText};
+use crate::ocr::{Batch, Engine, OcrOutcome, OcrRequest};
+use crate::render::{preprocess_for_ocr, save_debug_png, Renderer};
+
+pub const DEBUG_FRAME_CAP: usize = 500;
+pub const DEFAULT_BATCH: usize = 256;
+
+pub struct PipelineOptions {
+    pub debug_dir: Option<PathBuf>,
+    pub batch_size: usize,
+    pub verbose: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct PipelineStats {
+    /// Objects handed to the renderer (before any filtering).
+    pub objects_total: usize,
+    /// OCR jobs actually run (cache misses).
+    pub ocr_runs: usize,
+    /// Objects answered from the OCR cache.
+    pub cache_hits: usize,
+    /// Objects with no visible ink (dropped before OCR).
+    pub preprocess_failures: usize,
+}
+
+pub struct Processed {
+    pub frames: Vec<Frame>,
+    pub video_size: Option<(u16, u16)>,
+    pub stats: PipelineStats,
+}
+
+/// One rendered object queued for OCR.
+struct Pending {
+    frame_idx: usize,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    gray: Arc<Vec<u8>>,
+    gw: u32,
+    gh: u32,
+}
+
+/// Render + preprocess + OCR a stream of display sets.
+///
+/// The main thread keeps rendering while workers OCR the previous batch:
+/// a batch is submitted as soon as it is full, and only collected once the
+/// next batch has been rendered (or the stream ends).
+pub fn process_sets<'a>(
+    engine: &Engine,
+    sets: impl Iterator<Item = &'a DisplaySet>,
+    opts: &PipelineOptions,
+) -> Result<Processed> {
+    let mut renderer = Renderer::new();
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut stats = PipelineStats::default();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut inflight: Option<(Batch, Vec<Pending>)> = None;
+    let mut debug_saved = 0usize;
+    let mut last_report = Instant::now();
+    let total = sets.size_hint().0;
+
+    for (i, set) in sets.enumerate() {
+        let Some(rendered) = renderer.render(set) else {
+            continue;
+        };
+        if rendered.objects.is_empty() {
+            continue;
+        }
+        stats.objects_total += rendered.objects.len();
+        let frame_idx = frames.len();
+        frames.push(Frame {
+            start_ms: set.pts_ms,
+            objects: Vec::new(),
+        });
+
+        for obj in &rendered.objects {
+            let Some((gray, gw, gh)) = preprocess_for_ocr(&obj.ink, obj.width, obj.height) else {
+                stats.preprocess_failures += 1;
+                frames[frame_idx].objects.push(ObjectText {
+                    text: String::new(),
+                    x: obj.x,
+                    y: obj.y,
+                    width: obj.width,
+                    height: obj.height,
+                    confidence: 0.0,
+                });
+                continue;
+            };
+            if let Some(dir) = &opts.debug_dir {
+                if debug_saved < DEBUG_FRAME_CAP {
+                    let _ = std::fs::create_dir_all(dir);
+                    save_debug_png(
+                        dir.join(format!("{frame_idx:06}_{:02}.png", obj.object_id)),
+                        &obj.rgba,
+                        obj.width,
+                        obj.height,
+                    );
+                    save_prepared_png(
+                        dir.join(format!("{frame_idx:06}_{:02}_ocr.png", obj.object_id)),
+                        &gray,
+                        gw,
+                        gh,
+                    );
+                    debug_saved += 1;
+                }
+            }
+            pending.push(Pending {
+                frame_idx,
+                x: obj.x,
+                y: obj.y,
+                width: obj.width,
+                height: obj.height,
+                gray: Arc::new(gray),
+                gw,
+                gh,
+            });
+        }
+
+        if pending.len() >= opts.batch_size.max(1) {
+            if let Some((batch, prev)) = inflight.take() {
+                apply(&mut frames, &prev, engine.collect(batch)?)?;
+                stats.ocr_runs += prev.len();
+            }
+            inflight = Some(submit(engine, &mut pending)?);
+        }
+
+        if opts.verbose && last_report.elapsed() > Duration::from_secs(2) {
+            let t = set.pts_ms;
+            eprintln!(
+                "  [{:.1}%] {}/{} frames, {} cues, t={:02}:{:02}:{:02}...",
+                (i as f64 / total.max(1) as f64) * 100.0,
+                i + 1,
+                total,
+                frames.len(),
+                t / 3_600_000.0,
+                (t / 60_000.0) % 60.0,
+                (t / 1000.0) % 60.0
+            );
+            last_report = Instant::now();
+        }
+    }
+
+    // At the end of the stream there can be a submitted-but-uncollected
+    // batch AND a trailing partial batch; both must be collected.
+    if let Some((batch, prev)) = inflight.take() {
+        apply(&mut frames, &prev, engine.collect(batch)?)?;
+        stats.ocr_runs += prev.len();
+    }
+    if !pending.is_empty() {
+        let (batch, drained) = submit(engine, &mut pending)?;
+        apply(&mut frames, &drained, engine.collect(batch)?)?;
+        stats.ocr_runs += drained.len();
+    }
+
+    Ok(Processed {
+        frames,
+        video_size: renderer.video_size(),
+        stats,
+    })
+}
+
+fn submit(engine: &Engine, pending: &mut Vec<Pending>) -> Result<(Batch, Vec<Pending>)> {
+    let drained = std::mem::take(pending);
+    let requests: Vec<OcrRequest> = drained
+        .iter()
+        .map(|p| OcrRequest {
+            data: p.gray.clone(),
+            width: p.gw,
+            height: p.gh,
+        })
+        .collect();
+    let batch = engine.submit(&requests)?;
+    Ok((batch, drained))
+}
+
+fn apply(frames: &mut [Frame], pending: &[Pending], outcomes: Vec<OcrOutcome>) -> Result<()> {
+    for (p, oc) in pending.iter().zip(outcomes) {
+        frames[p.frame_idx].objects.push(ObjectText {
+            text: oc.text,
+            x: p.x,
+            y: p.y,
+            width: p.width,
+            height: p.height,
+            confidence: oc.confidence,
+        });
+    }
+    Ok(())
+}
+
+fn save_prepared_png(path: impl AsRef<std::path::Path>, gray: &[u8], w: u32, h: u32) {
+    let Some(img) = image::GrayImage::from_raw(w, h, gray.to_vec()) else {
+        return;
+    };
+    let _ = image::DynamicImage::ImageLuma8(img).save(path);
+}
