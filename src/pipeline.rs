@@ -1,3 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +39,44 @@ pub struct Processed {
     pub stats: PipelineStats,
 }
 
+/// Results for already-OCR'd bitmaps.
+///
+/// A PGS subtitle is usually shown for several seconds, so the same prepared
+/// bitmap is re-submitted on every frame; caching the tesseract output keyed
+/// by the bitmap avoids re-running OCR for it.
+#[derive(Default)]
+pub struct OcrCache {
+    entries: HashMap<(u64, u32, u32), (String, f32)>,
+    hits: usize,
+}
+
+impl OcrCache {
+    pub fn get(&mut self, data: &[u8], w: u32, h: u32) -> Option<(String, f32)> {
+        let key = key_for(data, w, h);
+        let found = self.entries.get(&key).cloned();
+        if found.is_some() {
+            self.hits += 1;
+        }
+        found
+    }
+
+    pub fn insert(&mut self, data: &[u8], w: u32, h: u32, text: String, confidence: f32) {
+        self.entries.insert(key_for(data, w, h), (text, confidence));
+    }
+
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+}
+
+fn key_for(data: &[u8], w: u32, h: u32) -> (u64, u32, u32) {
+    let mut hasher = DefaultHasher::new();
+    w.hash(&mut hasher);
+    h.hash(&mut hasher);
+    data.hash(&mut hasher);
+    (hasher.finish(), w, h)
+}
+
 /// One rendered object queued for OCR.
 struct Pending {
     frame_idx: usize,
@@ -56,6 +97,7 @@ struct Pending {
 pub fn process_sets<'a>(
     engine: &Engine,
     sets: impl Iterator<Item = &'a DisplaySet>,
+    cache: &mut OcrCache,
     opts: &PipelineOptions,
 ) -> Result<Processed> {
     let mut renderer = Renderer::new();
@@ -112,6 +154,17 @@ pub fn process_sets<'a>(
                     debug_saved += 1;
                 }
             }
+            if let Some((text, confidence)) = cache.get(&gray, gw, gh) {
+                frames[frame_idx].objects.push(ObjectText {
+                    text,
+                    x: obj.x,
+                    y: obj.y,
+                    width: obj.width,
+                    height: obj.height,
+                    confidence,
+                });
+                continue;
+            }
             pending.push(Pending {
                 frame_idx,
                 x: obj.x,
@@ -126,7 +179,7 @@ pub fn process_sets<'a>(
 
         if pending.len() >= opts.batch_size.max(1) {
             if let Some((batch, prev)) = inflight.take() {
-                apply(&mut frames, &prev, engine.collect(batch)?)?;
+                apply(&mut frames, &prev, engine.collect(batch)?, cache)?;
                 stats.ocr_runs += prev.len();
             }
             inflight = Some(submit(engine, &mut pending)?);
@@ -151,14 +204,15 @@ pub fn process_sets<'a>(
     // At the end of the stream there can be a submitted-but-uncollected
     // batch AND a trailing partial batch; both must be collected.
     if let Some((batch, prev)) = inflight.take() {
-        apply(&mut frames, &prev, engine.collect(batch)?)?;
+        apply(&mut frames, &prev, engine.collect(batch)?, cache)?;
         stats.ocr_runs += prev.len();
     }
     if !pending.is_empty() {
         let (batch, drained) = submit(engine, &mut pending)?;
-        apply(&mut frames, &drained, engine.collect(batch)?)?;
+        apply(&mut frames, &drained, engine.collect(batch)?, cache)?;
         stats.ocr_runs += drained.len();
     }
+    stats.cache_hits = cache.hits();
 
     Ok(Processed {
         frames,
@@ -181,8 +235,14 @@ fn submit(engine: &Engine, pending: &mut Vec<Pending>) -> Result<(Batch, Vec<Pen
     Ok((batch, drained))
 }
 
-fn apply(frames: &mut [Frame], pending: &[Pending], outcomes: Vec<OcrOutcome>) -> Result<()> {
+fn apply(
+    frames: &mut [Frame],
+    pending: &[Pending],
+    outcomes: Vec<OcrOutcome>,
+    cache: &mut OcrCache,
+) -> Result<()> {
     for (p, oc) in pending.iter().zip(outcomes) {
+        cache.insert(&p.gray, p.gw, p.gh, oc.text.clone(), oc.confidence);
         frames[p.frame_idx].objects.push(ObjectText {
             text: oc.text,
             x: p.x,

@@ -9,7 +9,7 @@ use rustitles::events::{build_events, Frame};
 use rustitles::extract::{extract_display_sets, list_tracks, select_track, TrackInfo};
 use rustitles::ocr::{Engine, EngineConfig};
 use rustitles::out::{ass, srt};
-use rustitles::pipeline::{process_sets, PipelineOptions, DEFAULT_BATCH};
+use rustitles::pipeline::{process_sets, OcrCache, PipelineOptions, DEFAULT_BATCH};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -140,10 +140,12 @@ fn main() -> Result<()> {
     })
     .context("failed to initialize OCR engine")?;
 
+    let mut ocr_cache = OcrCache::default();
     let t_ocr = Instant::now();
     let processed = process_sets(
         &engine,
         ex.sets.iter().map(|(_, s)| s),
+        &mut ocr_cache,
         &PipelineOptions {
             debug_dir: cli.debug_dir.clone(),
             batch_size: DEFAULT_BATCH,
@@ -208,6 +210,9 @@ fn main() -> Result<()> {
             "display_sets": total_frames,
             "cues": events.len(),
             "ocr_objects": stats.ocr_runs,
+            "ocr_cache_hits": stats.cache_hits,
+            "objects_rendered": stats.objects_total,
+            "preprocess_failures": stats.preprocess_failures,
             "extract_secs": extract_secs,
             "ocr_secs": ocr_secs,
             "total_secs": total_secs,
