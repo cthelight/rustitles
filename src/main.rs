@@ -186,16 +186,11 @@ fn main() -> Result<()> {
         }
     };
     let play_res = processed.video_size.unwrap_or((1920, 1080));
-    match cli.format {
-        Format::Srt => {
-            let n = srt::write_srt(&events, &out_path)?;
-            eprintln!("Wrote {n} lines to {}", out_path.display());
-        }
-        Format::Ass => {
-            let n = ass::write_ass(&events, play_res, &out_path)?;
-            eprintln!("Wrote {n} lines to {}", out_path.display());
-        }
-    }
+    let cues_written = match cli.format {
+        Format::Srt => srt::write_srt(&events, &out_path)?,
+        Format::Ass => ass::write_ass(&events, play_res, &out_path)?,
+    };
+    eprintln!("Wrote {cues_written} cues to {}", out_path.display());
 
     let total_secs = t0.elapsed().as_secs_f64();
     eprintln!(

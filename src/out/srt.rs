@@ -14,7 +14,7 @@ pub fn format_srt_time(ms: f64) -> String {
     format!("{:02}:{:02}:{:02},{:03}", h, m, s, millis)
 }
 
-pub fn render_srt(events: &[SubtitleEvent]) -> String {
+pub fn render_srt(events: &[SubtitleEvent]) -> (String, usize) {
     let mut out = String::new();
     let mut idx = 0usize;
     for ev in events {
@@ -33,13 +33,13 @@ pub fn render_srt(events: &[SubtitleEvent]) -> String {
         let _ = writeln!(out, "{text}");
         let _ = writeln!(out);
     }
-    out
+    (out, idx)
 }
 
 pub fn write_srt(events: &[SubtitleEvent], path: &Path) -> Result<usize> {
-    let content = render_srt(events);
+    let (content, cues) = render_srt(events);
     std::fs::write(path, &content)?;
-    Ok(content.lines().count())
+    Ok(cues)
 }
 
 #[cfg(test)]
@@ -72,10 +72,11 @@ mod tests {
 
     #[test]
     fn srt_golden() {
-        let srt = render_srt(&[
+        let (srt, cues) = render_srt(&[
             ev(1000.0, 4000.0, "Hello"),
             ev(4500.0, 8000.0, "Line one\nLine two"),
         ]);
+        assert_eq!(cues, 2);
         assert_eq!(
             srt,
             "1\n00:00:01,000 --> 00:00:04,000\nHello\n\n\
@@ -87,7 +88,8 @@ mod tests {
     fn srt_skips_empty() {
         let mut e = ev(1000.0, 4000.0, "");
         e.objects[0].text = "   ".into();
-        let srt = render_srt(&[e, ev(5000.0, 8000.0, "Only")]);
+        let (srt, cues) = render_srt(&[e, ev(5000.0, 8000.0, "Only")]);
+        assert_eq!(cues, 1);
         assert!(srt.starts_with("1\n00:00:05,000"));
     }
 }

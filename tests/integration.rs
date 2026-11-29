@@ -127,7 +127,7 @@ fn pipeline_to_srt() {
     }];
     let events = build_events(frames);
     assert_eq!(events.len(), 1);
-    let srt_text = srt::render_srt(&events);
+    let (srt_text, _) = srt::render_srt(&events);
     assert!(srt_text.contains("1\n00:00:01,000 --> 00:00:04,000\nHello world"));
 }
 

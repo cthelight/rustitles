@@ -28,13 +28,14 @@ fn escape_ass(s: &str) -> String {
     out
 }
 
-pub fn render_ass(events: &[SubtitleEvent], play_res: (u16, u16)) -> String {
+pub fn render_ass(events: &[SubtitleEvent], play_res: (u16, u16)) -> (String, usize) {
     let (rw, rh) = if play_res.0 == 0 || play_res.1 == 0 {
         (1920, 1080)
     } else {
         play_res
     };
     let mut out = String::new();
+    let mut cues = 0usize;
     let _ = write!(
         out,
         "[Script Info]\nTitle: Rustitles\nScriptType: v4.00+\nPlayResX: {rw}\nPlayResY: {rh}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
@@ -48,6 +49,7 @@ pub fn render_ass(events: &[SubtitleEvent], play_res: (u16, u16)) -> String {
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
     for ev in events {
+        let mut wrote = false;
         for o in ev.objects.iter().filter(|o| !o.text.trim().is_empty()) {
             let text = o.text.trim();
             // The object's height spans all its lines; ASS font size is
@@ -63,15 +65,19 @@ pub fn render_ass(events: &[SubtitleEvent], play_res: (u16, u16)) -> String {
                 o.y,
                 escape_ass(text)
             );
+            wrote = true;
+        }
+        if wrote {
+            cues += 1;
         }
     }
-    out
+    (out, cues)
 }
 
 pub fn write_ass(events: &[SubtitleEvent], play_res: (u16, u16), path: &Path) -> Result<usize> {
-    let content = render_ass(events, play_res);
+    let (content, cues) = render_ass(events, play_res);
     std::fs::write(path, &content)?;
-    Ok(content.lines().count())
+    Ok(cues)
 }
 
 #[cfg(test)]
@@ -102,7 +108,8 @@ mod tests {
 
     #[test]
     fn ass_golden() {
-        let ass = render_ass(&[ev(1000.0, 4000.0, "Hello", 100, 900, 40)], (1920, 1080));
+        let (ass, cues) = render_ass(&[ev(1000.0, 4000.0, "Hello", 100, 900, 40)], (1920, 1080));
+        assert_eq!(cues, 1);
         assert!(ass.contains("PlayResX: 1920"));
         assert!(ass.contains("PlayResY: 1080"));
         // Top-left alignment so \pos(x,y) matches the PGS object's top-left corner.
@@ -114,18 +121,19 @@ mod tests {
 
     #[test]
     fn ass_escapes_braces() {
-        let ass = render_ass(&[ev(0.0, 1000.0, "a{b}c\\d", 0, 0, 20)], (1920, 1080));
+        let (ass, _) = render_ass(&[ev(0.0, 1000.0, "a{b}c\\d", 0, 0, 20)], (1920, 1080));
         assert!(ass.contains("a\\{b\\}c\\\\d"));
     }
 
     #[test]
     fn ass_multiline_becomes_hard_break() {
-        let ass = render_ass(
+        let (ass, cues) = render_ass(
             &[ev(0.0, 1000.0, "line one\nline two", 0, 0, 20)],
             (1920, 1080),
         );
         // 20px object over 2 lines -> 10px per line, floored at 12.
         assert!(ass.contains("{\\fs12\\pos(0,0)}line one\\Nline two"));
+        assert_eq!(cues, 1);
         assert_eq!(
             ass.lines().filter(|l| l.starts_with("Dialogue:")).count(),
             1
@@ -134,13 +142,22 @@ mod tests {
 
     #[test]
     fn ass_font_size_is_per_line() {
-        let ass = render_ass(
+        let (ass, _) = render_ass(
             &[ev(0.0, 1000.0, "line one\nline two", 0, 0, 80)],
             (1920, 1080),
         );
         assert!(ass.contains("{\\fs40\\pos(0,0)}line one\\Nline two"));
 
-        let ass = render_ass(&[ev(0.0, 1000.0, "one line", 0, 0, 80)], (1920, 1080));
+        let (ass, _) = render_ass(&[ev(0.0, 1000.0, "one line", 0, 0, 80)], (1920, 1080));
         assert!(ass.contains("{\\fs80\\pos(0,0)}one line"));
+    }
+
+    #[test]
+    fn ass_empty_event_yields_no_cue() {
+        let mut e = ev(0.0, 1000.0, "   ", 0, 0, 20);
+        e.objects[0].text = "   ".into();
+        let (ass, cues) = render_ass(&[e], (1920, 1080));
+        assert_eq!(cues, 0);
+        assert!(!ass.contains("Dialogue:"));
     }
 }
