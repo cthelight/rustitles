@@ -5,9 +5,13 @@ use libpgs::pgs::{decode_rle, DisplaySet, OdsData, PcsData, PdsData, SegmentType
 
 pub struct RenderedObject {
     pub object_id: u16,
-    /// Placement on the video canvas.
+    /// Placement of the object's top-left corner on the video canvas.
     pub x: u16,
     pub y: u16,
+    /// Crop offset of the visible region inside the object bitmap.
+    pub crop_x: u16,
+    pub crop_y: u16,
+    /// Size of the visible (cropped) region.
     pub width: u16,
     pub height: u16,
     /// Grayscale ink image (w * h): opacity of the glyph at each pixel
@@ -15,8 +19,9 @@ pub struct RenderedObject {
     /// intentionally dropped: OCR only needs glyph shape, and subtitle text
     /// is most often white, so luminance alone would erase it.
     pub ink: Vec<u8>,
-    /// Straight RGBA pixels (w * h * 4), for debug output.
-    pub rgba: Vec<u8>,
+    /// Straight RGBA pixels (w * h * 4), for debug output. Only built when
+    /// requested (see `Renderer::render`).
+    pub rgba: Option<Vec<u8>>,
 }
 
 pub struct RenderedSet {
@@ -42,7 +47,9 @@ impl Renderer {
         self.video
     }
 
-    pub fn render(&mut self, set: &DisplaySet) -> Option<RenderedSet> {
+    /// Render one display set. `want_rgba` controls whether the (costly)
+    /// RGBA debug image is built for each object.
+    pub fn render(&mut self, set: &DisplaySet, want_rgba: bool) -> Option<RenderedSet> {
         let pcs = set
             .segments
             .iter()
@@ -71,7 +78,7 @@ impl Renderer {
                 objects: Vec::new(),
             });
         };
-        let slots = build_slots(palette);
+        let lut = build_lut(palette);
 
         let mut objects: HashMap<u16, (u16, u16, Vec<u8>)> = HashMap::new();
         for s in &set.segments {
@@ -130,18 +137,19 @@ impl Renderer {
             }
 
             let mut ink = Vec::with_capacity((cw * ch) as usize);
-            let mut rgba = Vec::with_capacity((cw * ch) as usize * 4);
+            let mut rgba = want_rgba.then(|| Vec::with_capacity((cw * ch) as usize * 4));
             let ow = *w as usize;
             for row in 0..ch {
                 let src = (cy + row) as usize * ow + cx as usize;
                 for col in 0..cw {
-                    let idx = pixels[src + col as usize] as usize;
-                    let (_y, r, g, b, a) = color_from_index(&slots, idx);
-                    ink.push(a);
-                    rgba.push(r);
-                    rgba.push(g);
-                    rgba.push(b);
-                    rgba.push(a);
+                    let packed = lut[pixels[src + col as usize] as usize];
+                    ink.push(packed as u8);
+                    if let Some(rgba) = rgba.as_mut() {
+                        rgba.push((packed >> 8) as u8);
+                        rgba.push((packed >> 16) as u8);
+                        rgba.push((packed >> 24) as u8);
+                        rgba.push(packed as u8);
+                    }
                 }
             }
 
@@ -149,6 +157,8 @@ impl Renderer {
                 object_id: co.object_id,
                 x: co.x,
                 y: co.y,
+                crop_x: cx,
+                crop_y: cy,
                 width: cw,
                 height: ch,
                 ink,
@@ -160,49 +170,48 @@ impl Renderer {
     }
 }
 
-/// One resolved palette slot: decoded BT.601-limited YCbCr plus opacity.
-#[derive(Clone, Copy)]
-struct PaletteSlot {
-    lum: u8,
-    cr: u8,
-    cb: u8,
-    alpha: u8,
-}
-
-fn build_slots(palette: &PdsData) -> Vec<Option<PaletteSlot>> {
+/// One entry of the per-pixel lookup table, packed as
+/// `alpha | r << 8 | g << 16 | b << 24`. Undefined slots stay 0
+/// (fully transparent, black).
+///
+/// The expensive YCbCr->RGB conversion is done once per palette entry
+/// instead of once per pixel.
+fn build_lut(palette: &PdsData) -> [u32; 256] {
     // A PGS palette can hold up to 256 entries (the object bitmap stores one
     // palette index per pixel, i.e. a full byte). Map every defined slot.
-    let mut slots: Vec<Option<PaletteSlot>> = vec![None; 256];
+    let mut lut = [0u32; 256];
     for e in &palette.entries {
-        slots[e.id as usize] = Some(PaletteSlot {
-            lum: e.luminance,
-            cr: e.cr,
-            cb: e.cb,
-            alpha: e.alpha,
-        });
+        // BT.601 limited range YCbCr -> RGB
+        let y = (e.luminance as f32 - 16.0) * (255.0 / 219.0);
+        let cr = e.cr as f32 - 128.0;
+        let cb = e.cb as f32 - 128.0;
+        let r = (y + 1.402 * cr).clamp(0.0, 255.0) as u8;
+        let g = (y - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0) as u8;
+        let b = (y + 1.772 * cb).clamp(0.0, 255.0) as u8;
+        lut[e.id as usize] = e.alpha as u32
+            | (r as u32) << 8
+            | (g as u32) << 16
+            | (b as u32) << 24;
     }
-    slots
+    lut
 }
 
-/// Decode a palette index into (luma, r, g, b, alpha).
-fn color_from_index(slots: &[Option<PaletteSlot>], idx: usize) -> (f32, u8, u8, u8, u8) {
-    let Some(slot) = slots.get(idx).and_then(|s| *s) else {
-        return (0.0, 0, 0, 0, 0);
-    };
-    // BT.601 limited range YCbCr -> RGB
-    let y = (slot.lum as f32 - 16.0) * (255.0 / 219.0);
-    let cr = slot.cr as f32 - 128.0;
-    let cb = slot.cb as f32 - 128.0;
-    let r = (y + 1.402 * cr).clamp(0.0, 255.0) as u8;
-    let g = (y - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0) as u8;
-    let b = (y + 1.772 * cb).clamp(0.0, 255.0) as u8;
-    (y.clamp(0.0, 255.0), r, g, b, slot.alpha)
+/// A tesseract-ready bitmap: dark text on white, cropped to the ink
+/// bounding box, upscaled when small, padded.
+pub struct PreparedImage {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Ink bounding box, in pixels, relative to the visible (cropped)
+    /// object's top-left corner.
+    pub ink_x: u16,
+    pub ink_y: u16,
+    pub ink_width: u16,
+    pub ink_height: u16,
 }
 
-/// Turn an ink image into a tesseract-friendly bitmap: dark text on white,
-/// cropped to the ink bounding box, upscaled when small, padded.
-/// Returns (data, width, height).
-pub fn preprocess_for_ocr(ink: &[u8], width: u16, height: u16) -> Option<(Vec<u8>, u32, u32)> {
+/// Turn an ink image into a tesseract-friendly bitmap.
+pub fn preprocess_for_ocr(ink: &[u8], width: u16, height: u16) -> Option<PreparedImage> {
     let w = width as usize;
     let h = height as usize;
     if w == 0 || h == 0 || ink.len() < w * h {
@@ -234,40 +243,48 @@ pub fn preprocess_for_ocr(ink: &[u8], width: u16, height: u16) -> Option<(Vec<u8
         return None;
     }
 
-    let mut buf = Vec::with_capacity(w * h);
-    for &v in ink {
-        buf.push(255u8.saturating_sub(v));
-    }
-    let img = GrayImage::from_raw(w as u32, h as u32, buf)?;
-
     let bw = (max_x - min_x + 1) as u32;
     let bh = (max_y - min_y + 1) as u32;
-    let cropped = image::imageops::crop_imm(&img, min_x as u32, min_y as u32, bw, bh).to_image();
+
+    // Crop and invert (dark text on white) in a single pass.
+    let mut cropped: Vec<u8> = Vec::with_capacity((bw * bh) as usize);
+    for y in 0..bh as usize {
+        let src = (min_y + y) * w + min_x;
+        for x in 0..bw as usize {
+            cropped.push(255u8.saturating_sub(ink[src + x]));
+        }
+    }
+    let img = GrayImage::from_raw(bw, bh, cropped)?;
 
     // Upscale small bitmaps: Tesseract prefers ~48px+ tall text.
-    let scale = if (bh as f32) < 48.0 {
-        (48.0 / bh as f32).min(3.0)
+    // Triangle (bilinear) is a few times faster than Lanczos3 and makes no
+    // practical difference for OCR of already-antialiased glyphs.
+    let prepared = if (bh as f32) < 48.0 {
+        let scale = (48.0 / bh as f32).min(3.0);
+        let nw = ((bw as f32) * scale).round().max(1.0) as u32;
+        let nh = ((bh as f32) * scale).round().max(1.0) as u32;
+        image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
     } else {
-        1.0
-    };
-    let (nw, nh) = (
-        ((bw as f32) * scale).round().max(1.0) as u32,
-        ((bh as f32) * scale).round().max(1.0) as u32,
-    );
-    let prepared = if scale > 1.0 {
-        image::imageops::resize(&cropped, nw, nh, image::imageops::FilterType::Lanczos3)
-    } else {
-        cropped
+        img
     };
 
     const PAD: u32 = 16;
+    let (nw, nh) = (prepared.width(), prepared.height());
     let (ow, oh) = (nw + 2 * PAD, nh + 2 * PAD);
     let mut out = vec![255u8; (ow * oh) as usize];
     for (y, row) in prepared.as_raw().chunks_exact(nw as usize).enumerate() {
         let start = ((y + PAD as usize) * ow as usize) + PAD as usize;
         out[start..start + nw as usize].copy_from_slice(row);
     }
-    Some((out, ow, oh))
+    Some(PreparedImage {
+        data: out,
+        width: ow,
+        height: oh,
+        ink_x: min_x as u16,
+        ink_y: min_y as u16,
+        ink_width: bw as u16,
+        ink_height: bh as u16,
+    })
 }
 
 pub fn save_debug_png(path: impl AsRef<std::path::Path>, rgba: &[u8], w: u16, h: u16) {
@@ -292,9 +309,11 @@ mod tests {
         ink[13] = 255;
         ink[23] = 255;
         ink[24] = 255;
-        let (data, w, h) = preprocess_for_ocr(&ink, 10, 10).unwrap();
+        let p = preprocess_for_ocr(&ink, 10, 10).unwrap();
+        let (data, w, h) = (&p.data, p.width, p.height);
         assert_eq!(data.len(), (w * h) as usize);
-        // 3x3 ink box upscaled 3x (cap) + 2*16 padding.
+        // 3x2 ink box at (2,1), upscaled 3x (cap) + 2*16 padding.
+        assert_eq!((p.ink_x, p.ink_y, p.ink_width, p.ink_height), (2, 1, 3, 2));
         assert_eq!(w, 3 * 3 + 32);
         assert_eq!(h, 2 * 3 + 32);
         // Center pixel should be dark ink (255 ink -> 0 gray).
@@ -308,9 +327,10 @@ mod tests {
     fn preprocess_large_image_not_upscaled() {
         let mut ink = vec![0u8; 100 * 60];
         ink.fill(255);
-        let (data, w, h) = preprocess_for_ocr(&ink, 100, 60).unwrap();
-        assert_eq!(w, 100 + 32);
-        assert_eq!(h, 60 + 32);
-        assert_eq!(data.len(), (w * h) as usize);
+        let p = preprocess_for_ocr(&ink, 100, 60).unwrap();
+        assert_eq!((p.ink_x, p.ink_y, p.ink_width, p.ink_height), (0, 0, 100, 60));
+        assert_eq!(p.width, 100 + 32);
+        assert_eq!(p.height, 60 + 32);
+        assert_eq!(p.data.len(), (p.width * p.height) as usize);
     }
 }

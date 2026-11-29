@@ -72,34 +72,36 @@ fn sample_set(pts_ms: f64) -> libpgs::pgs::DisplaySet {
 fn render_synthetic_set() {
     let set = sample_set(1000.0);
     let mut renderer = Renderer::new();
-    let rendered = renderer.render(&set).expect("renders");
+    let rendered = renderer.render(&set, true).expect("renders");
     assert_eq!((rendered.video_width, rendered.video_height), (1920, 1080));
     assert_eq!(rendered.objects.len(), 1);
     let o = &rendered.objects[0];
-    assert_eq!((o.x, o.y, o.width, o.height), (100, 900, 32, 8));
+    assert_eq!((o.x, o.y, o.crop_x, o.crop_y), (100, 900, 0, 0));
+    assert_eq!((o.width, o.height), (32, 8));
     // Opaque white glyph region has full ink; corners are transparent.
     assert_eq!(o.ink[(3 * 32 + 16) as usize], 255);
     assert_eq!(o.ink[0], 0);
     assert_eq!(o.ink.len(), 32 * 8);
-    assert_eq!(o.rgba.len(), 32 * 8 * 4);
+    assert_eq!(o.rgba.as_ref().expect("rgba requested").len(), 32 * 8 * 4);
     // RGBA of a white pixel: luma 235 -> full-range 255, alpha 255.
+    let rgba = o.rgba.as_ref().expect("rgba requested");
     let p = (3 * 32 + 16) as usize * 4;
-    assert_eq!(o.rgba[p], 255);
-    assert_eq!(o.rgba[p + 3], 255);
+    assert_eq!(rgba[p], 255);
+    assert_eq!(rgba[p + 3], 255);
 }
 
 #[test]
 fn render_palette_reused_across_sets() {
     let set1 = sample_set(1000.0);
     let mut renderer = Renderer::new();
-    assert!(renderer.render(&set1).is_some());
+    assert!(renderer.render(&set1, false).is_some());
 
     // Second set reuses the palette (no PDS in set2's segments is fine —
     // the renderer remembers it). Build a PCS-only set referencing object 10
     // defined in set1: object missing here, so it renders empty, but the
     // palette lookup path still works when the object is present.
     let set2 = sample_set(2000.0);
-    let rendered = renderer.render(&set2).expect("renders");
+    let rendered = renderer.render(&set2, false).expect("renders");
     assert_eq!(rendered.objects.len(), 1);
 }
 
@@ -107,10 +109,10 @@ fn render_palette_reused_across_sets() {
 fn pipeline_to_srt() {
     let set = sample_set(1000.0);
     let mut renderer = Renderer::new();
-    let rendered = renderer.render(&set).unwrap();
+    let rendered = renderer.render(&set, false).unwrap();
     let obj = &rendered.objects[0];
-    let (gray, w, h) = preprocess_for_ocr(&obj.ink, obj.width, obj.height).unwrap();
-    assert_eq!(gray.len(), (w * h) as usize);
+    let prepared = preprocess_for_ocr(&obj.ink, obj.width, obj.height).unwrap();
+    assert_eq!(prepared.data.len(), (prepared.width * prepared.height) as usize);
 
     let frames = vec![Frame {
         start_ms: set.pts_ms,
@@ -152,6 +154,6 @@ fn render_missing_object_yields_empty() {
         .build()
         .unwrap();
     let mut renderer = Renderer::new();
-    let rendered = renderer.render(&set).unwrap();
+    let rendered = renderer.render(&set, false).unwrap();
     assert!(rendered.objects.is_empty());
 }

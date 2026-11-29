@@ -110,7 +110,7 @@ pub fn process_sets<'a>(
     let total = sets.size_hint().0;
 
     for (i, set) in sets.enumerate() {
-        let Some(rendered) = renderer.render(set) else {
+        let Some(rendered) = renderer.render(set, opts.debug_dir.is_some()) else {
             continue;
         };
         if rendered.objects.is_empty() {
@@ -124,7 +124,7 @@ pub fn process_sets<'a>(
         });
 
         for obj in &rendered.objects {
-            let Some((gray, gw, gh)) = preprocess_for_ocr(&obj.ink, obj.width, obj.height) else {
+            let Some(prepared) = preprocess_for_ocr(&obj.ink, obj.width, obj.height) else {
                 stats.preprocess_failures += 1;
                 frames[frame_idx].objects.push(ObjectText {
                     text: String::new(),
@@ -139,22 +139,25 @@ pub fn process_sets<'a>(
             if let Some(dir) = &opts.debug_dir {
                 if debug_saved < DEBUG_FRAME_CAP {
                     let _ = std::fs::create_dir_all(dir);
-                    save_debug_png(
-                        dir.join(format!("{frame_idx:06}_{:02}.png", obj.object_id)),
-                        &obj.rgba,
-                        obj.width,
-                        obj.height,
-                    );
+                    if let Some(rgba) = &obj.rgba {
+                        save_debug_png(
+                            dir.join(format!("{frame_idx:06}_{:02}.png", obj.object_id)),
+                            rgba,
+                            obj.width,
+                            obj.height,
+                        );
+                    }
                     save_prepared_png(
                         dir.join(format!("{frame_idx:06}_{:02}_ocr.png", obj.object_id)),
-                        &gray,
-                        gw,
-                        gh,
+                        &prepared.data,
+                        prepared.width,
+                        prepared.height,
                     );
                     debug_saved += 1;
                 }
             }
-            if let Some((text, confidence)) = cache.get(&gray, gw, gh) {
+            if let Some((text, confidence)) = cache.get(&prepared.data, prepared.width, prepared.height)
+            {
                 frames[frame_idx].objects.push(ObjectText {
                     text,
                     x: obj.x,
@@ -171,9 +174,9 @@ pub fn process_sets<'a>(
                 y: obj.y,
                 width: obj.width,
                 height: obj.height,
-                gray: Arc::new(gray),
-                gw,
-                gh,
+                gray: Arc::new(prepared.data),
+                gw: prepared.width,
+                gh: prepared.height,
             });
         }
 
