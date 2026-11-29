@@ -3,9 +3,8 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use libpgs::pgs::DisplaySet;
 use libpgs::{Extractor, PgsTrackInfo, TrackDisplaySet};
-use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct TrackInfo {
     pub track_id: u32,
     pub language: Option<String>,
@@ -13,7 +12,6 @@ pub struct TrackInfo {
     pub flag_default: bool,
     pub flag_forced: bool,
     pub display_set_count: Option<u64>,
-    pub container: String,
 }
 
 impl From<&PgsTrackInfo> for TrackInfo {
@@ -25,7 +23,6 @@ impl From<&PgsTrackInfo> for TrackInfo {
             flag_default: t.flag_default.unwrap_or(false),
             flag_forced: t.flag_forced.unwrap_or(false),
             display_set_count: t.display_set_count,
-            container: format!("{:?}", t.container),
         }
     }
 }
