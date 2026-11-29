@@ -129,6 +129,13 @@ fn main() -> Result<()> {
         ex.file_size as f64 / 1e6,
         read_pct
     );
+    if !ex.errors.is_empty() {
+        eprintln!(
+            "warning: skipped {} unreadable display set(s), last error: {}",
+            ex.errors.len(),
+            ex.errors.last().map_or("?", |e| e.as_str())
+        );
+    }
 
     let workers = cli.workers.unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -278,6 +285,7 @@ fn main() -> Result<()> {
             "input": cli.input.display().to_string(),
             "tracks": track_ids,
             "display_sets": total_frames,
+            "skipped_sets": ex.errors.len(),
             "cues": total_cues,
             "ocr_objects": sum_ocr_runs,
             "ocr_cache_hits": sum_cache_hits,

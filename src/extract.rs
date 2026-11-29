@@ -60,6 +60,8 @@ pub struct Extraction {
     pub language: Option<String>,
     pub file_size: u64,
     pub bytes_read: u64,
+    /// Read failures encountered and skipped (one entry per corrupt set).
+    pub errors: Vec<String>,
 }
 
 pub fn extract_display_sets(
@@ -75,8 +77,16 @@ pub fn extract_display_sets(
 
     let mut sets: Vec<(u32, DisplaySet)> = Vec::new();
     let mut language: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
     for item in &mut ex {
-        let tds: TrackDisplaySet = item.context("error reading display set")?;
+        let tds: TrackDisplaySet = match item {
+            Ok(tds) => tds,
+            Err(e) => {
+                // Skip corrupt sets instead of aborting the whole run.
+                errors.push(e.to_string());
+                continue;
+            }
+        };
         if language.is_none() {
             language = tds.language.clone();
         }
@@ -88,5 +98,6 @@ pub fn extract_display_sets(
         language,
         file_size: stats.file_size,
         bytes_read: stats.bytes_read,
+        errors,
     })
 }
