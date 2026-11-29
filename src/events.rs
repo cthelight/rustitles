@@ -39,13 +39,13 @@ pub struct Frame {
     pub objects: Vec<ObjectText>,
 }
 
-const MIN_DURATION_MS: f64 = 500.0;
 const MAX_GAP_FOR_NEXT_MS: f64 = 10_000.0;
 const DEFAULT_DURATION_MS: f64 = 3_000.0;
 const MERGE_GAP_MS: f64 = 1_500.0;
 
 /// Derive durations from PTS gaps and merge consecutive duplicate cues.
 /// `frames` must be sorted by start_ms and contain only non-empty frames.
+/// A cue ends exactly when the next cue starts, so cues never overlap.
 pub fn build_events(frames: Vec<Frame>) -> Vec<SubtitleEvent> {
     if frames.is_empty() {
         return Vec::new();
@@ -57,14 +57,14 @@ pub fn build_events(frames: Vec<Frame>) -> Vec<SubtitleEvent> {
             if gap > MAX_GAP_FOR_NEXT_MS {
                 f.start_ms + DEFAULT_DURATION_MS
             } else {
-                (f.start_ms + gap).max(f.start_ms + MIN_DURATION_MS)
+                frames[i + 1].start_ms
             }
         } else {
             f.start_ms + DEFAULT_DURATION_MS
         };
         events.push(SubtitleEvent {
             start_ms: f.start_ms,
-            end_ms: end.max(f.start_ms + MIN_DURATION_MS),
+            end_ms: end,
             objects: f.objects.clone(),
         });
     }
@@ -115,9 +115,10 @@ mod tests {
     }
 
     #[test]
-    fn min_duration_enforced() {
-        let evs = build_events(vec![frame(0.0, "a"), frame(100.0, "b")]);
-        assert!(evs[0].end_ms >= 500.0);
+    fn cue_end_clamped_to_next_start() {
+        let evs = build_events(vec![frame(0.0, "a"), frame(300.0, "b")]);
+        assert_eq!(evs[0].end_ms, 300.0);
+        assert!(evs[0].end_ms <= evs[1].start_ms);
     }
 
     #[test]
