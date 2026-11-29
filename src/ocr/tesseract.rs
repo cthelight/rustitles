@@ -34,14 +34,21 @@ impl TesseractBackend {
         })
     }
 
-    /// Recognize a grayscale (bpp=1) image. Returns (text, mean confidence 0-100).
-    /// Tries single-line PSM first, falls back to single-block.
+    /// Recognize a grayscale (bpp=1) image. Returns (text, mean confidence
+    /// 0-100). The page-segmentation mode is chosen from the bitmap's line
+    /// structure: multi-line objects use block mode (single-line mode would
+    /// truncate them), single-line objects try line mode first.
     pub fn recognize(&mut self, data: &[u8], width: u32, height: u32) -> (String, f32) {
+        let psms: &[TessPageSegMode] = if count_line_bands(data, width) >= 2 {
+            &[TessPageSegMode::PSM_SINGLE_BLOCK]
+        } else {
+            &[
+                TessPageSegMode::PSM_SINGLE_LINE,
+                TessPageSegMode::PSM_SINGLE_BLOCK,
+            ]
+        };
         let mut best: (String, f32) = (String::new(), f32::MIN);
-        for psm in [
-            TessPageSegMode::PSM_SINGLE_LINE,
-            TessPageSegMode::PSM_SINGLE_BLOCK,
-        ] {
+        for &psm in psms {
             if self.api.set_page_seg_mode(psm).is_err() {
                 break;
             }
@@ -95,9 +102,43 @@ fn resolve_tessdata_dir(override_dir: Option<&str>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("tessdata"))
 }
 
-/// Collapse whitespace so each object yields a single clean line.
+/// Count text line bands in a prepared bitmap (dark text on white):
+/// maximal runs of rows containing dark pixels, split by gaps of at least
+/// two fully white rows (tight leading stays one band).
+fn count_line_bands(data: &[u8], width: u32) -> usize {
+    let w = width as usize;
+    if w == 0 {
+        return 0;
+    }
+    const INK: u8 = 240;
+    let mut bands = 0usize;
+    let mut gap = 0usize;
+    let mut seen_ink = false;
+    for row in data.chunks_exact(w) {
+        if row.iter().any(|&p| p < INK) {
+            if seen_ink && gap >= 2 {
+                bands += 1;
+            }
+            seen_ink = true;
+            gap = 0;
+        } else if seen_ink {
+            gap += 1;
+        }
+    }
+    if seen_ink {
+        bands += 1;
+    }
+    bands
+}
+
+/// Clean up OCR text: collapse inner whitespace per line, keep line breaks,
+/// drop empty lines.
 fn normalize(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    s.lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -105,9 +146,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_collapses_whitespace() {
-        assert_eq!(normalize("  Hello,\n  world!  \n"), "Hello, world!");
+    fn normalize_collapses_whitespace_per_line() {
+        assert_eq!(normalize("  Hello,\n  world!  \n"), "Hello,\nworld!");
+        assert_eq!(normalize("a  b\n\nc   d\n"), "a b\nc d");
         assert_eq!(normalize("   "), "");
+    }
+
+    #[test]
+    fn line_bands_counts_separated_lines() {
+        // width 4: rows of ink/white, 2-row gap splits, 1-row gap doesn't
+        let one_line = vec![
+            0u8, 0, 0, 0, // ink
+            0, 0, 0, 0, // ink
+            255, 255, 255, 255, // white
+            0, 0, 0, 0, // ink
+        ];
+        assert_eq!(count_line_bands(&one_line, 4), 1);
+
+        let two_lines = vec![
+            0u8, 0, 0, 0, // ink
+            0, 0, 0, 0, // ink
+            255, 255, 255, 255, // white
+            255, 255, 255, 255, // white
+            0, 0, 0, 0, // ink
+            0, 0, 0, 0, // ink
+        ];
+        assert_eq!(count_line_bands(&two_lines, 4), 2);
+
+        assert_eq!(count_line_bands(&[255u8, 255], 2), 0);
+        assert_eq!(count_line_bands(&[], 0), 0);
+        assert_eq!(count_line_bands(&[0u8; 4], 4), 1);
     }
 
     #[test]
