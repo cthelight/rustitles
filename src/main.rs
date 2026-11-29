@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
+use libpgs::pgs::DisplaySet;
 
 use rustitles::events::{build_events, Frame};
 use rustitles::extract::{extract_display_sets, list_tracks, select_track, TrackInfo};
@@ -141,85 +143,181 @@ fn main() -> Result<()> {
     .context("failed to initialize OCR engine")?;
 
     let mut ocr_cache = OcrCache::default();
-    let t_ocr = Instant::now();
-    let processed = process_sets(
-        &engine,
-        ex.sets.iter().map(|(_, s)| s),
-        &mut ocr_cache,
-        &PipelineOptions {
-            debug_dir: cli.debug_dir.clone(),
-            batch_size: DEFAULT_BATCH,
-            verbose: cli.verbose,
-        },
-    )
-    .context("rendering/OCR pipeline failed")?;
-    let ocr_secs = t_ocr.elapsed().as_secs_f64();
 
-    let stats = processed.stats;
-    let mut frames = processed.frames;
-
-    // Drop objects below the confidence threshold, then frames without text.
-    for f in frames.iter_mut() {
-        f.objects
-            .retain(|o| o.text.trim().is_empty() || o.confidence >= cli.min_confidence);
-    }
-    let mut non_empty: Vec<Frame> = frames
-        .into_iter()
-        .filter(|f| f.objects.iter().any(|o| !o.text.trim().is_empty()))
-        .collect();
-    non_empty.sort_by(|a, b| {
-        a.start_ms
-            .partial_cmp(&b.start_ms)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let events = build_events(non_empty);
-
-    let out_path = match &cli.output {
-        Some(p) => p.clone(),
-        None => {
-            let stem = cli
-                .input
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "subtitles".into());
-            PathBuf::from(format!("{stem}.{}", cli.format.as_str()))
+    // Group display sets by track, preserving first-seen order.
+    let mut track_order: Vec<u32> = Vec::new();
+    let mut by_track: HashMap<u32, Vec<&DisplaySet>> = HashMap::new();
+    for (tid, set) in &ex.sets {
+        let v = by_track.entry(*tid).or_default();
+        if v.is_empty() {
+            track_order.push(*tid);
         }
+        v.push(set);
+    }
+    let multi = track_order.len() > 1;
+    let suffix_for = |tid: u32| -> String {
+        let lang = tracks
+            .iter()
+            .find(|t| t.track_id == tid)
+            .and_then(|t| t.language.clone())
+            .filter(|l| !l.is_empty());
+        if let Some(l) = &lang {
+            let sharing = track_order
+                .iter()
+                .filter(|&&id| {
+                    tracks
+                        .iter()
+                        .find(|t| t.track_id == id)
+                        .and_then(|t| t.language.clone())
+                        .as_deref()
+                        == Some(l.as_str())
+                })
+                .count();
+            if sharing == 1 {
+                return l.clone();
+            }
+        }
+        format!("t{tid}")
     };
-    let play_res = processed.video_size.unwrap_or((1920, 1080));
-    let cues_written = match cli.format {
-        Format::Srt => srt::write_srt(&events, &out_path)?,
-        Format::Ass => ass::write_ass(&events, play_res, &out_path)?,
-    };
-    eprintln!("Wrote {cues_written} cues to {}", out_path.display());
+
+    let stem = cli
+        .input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "subtitles".into());
+
+    let t_ocr = Instant::now();
+    let mut outputs: Vec<PathBuf> = Vec::new();
+    let mut total_cues = 0usize;
+    let mut sum_ocr_runs = 0usize;
+    let mut sum_cache_hits = 0usize;
+    let mut sum_objects = 0usize;
+    let mut sum_preproc = 0usize;
+    let mut play_res: (u16, u16) = (1920, 1080);
+
+    for tid in &track_order {
+        let sets = &by_track[tid];
+        if multi {
+            eprintln!(
+                "Track {tid} ({}): {} display sets",
+                suffix_for(*tid),
+                sets.len()
+            );
+        }
+        let suffix = suffix_for(*tid);
+        let out_path = if multi {
+            match &cli.output {
+                Some(p) => suffixed_path(p, &suffix, cli.format.as_str()),
+                None => PathBuf::from(format!("{stem}_{suffix}.{}", cli.format.as_str())),
+            }
+        } else {
+            match &cli.output {
+                Some(p) => p.clone(),
+                None => PathBuf::from(format!("{stem}.{}", cli.format.as_str())),
+            }
+        };
+        // Per-track debug subdirectory so frame indices don't collide.
+        let debug_dir = match &cli.debug_dir {
+            Some(d) if multi => Some(d.join(format!("t{tid}"))),
+            other => other.clone(),
+        };
+
+        let hits_before = ocr_cache.hits();
+        let processed = process_sets(
+            &engine,
+            sets.iter().copied(),
+            &mut ocr_cache,
+            &PipelineOptions {
+                debug_dir,
+                batch_size: DEFAULT_BATCH,
+                verbose: cli.verbose,
+            },
+        )
+        .with_context(|| format!("rendering/OCR pipeline failed for track {tid}"))?;
+        let mut stats = processed.stats;
+        stats.cache_hits = ocr_cache.hits() - hits_before;
+
+        let mut frames = processed.frames;
+        // Drop objects below the confidence threshold, then frames without text.
+        for f in frames.iter_mut() {
+            f.objects
+                .retain(|o| o.text.trim().is_empty() || o.confidence >= cli.min_confidence);
+        }
+        let mut non_empty: Vec<Frame> = frames
+            .into_iter()
+            .filter(|f| f.objects.iter().any(|o| !o.text.trim().is_empty()))
+            .collect();
+        non_empty.sort_by(|a, b| {
+            a.start_ms
+                .partial_cmp(&b.start_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let events = build_events(non_empty);
+
+        play_res = processed.video_size.unwrap_or(play_res);
+        let cues_written = match cli.format {
+            Format::Srt => srt::write_srt(&events, &out_path)?,
+            Format::Ass => ass::write_ass(&events, play_res, &out_path)?,
+        };
+        eprintln!("Wrote {cues_written} cues to {}", out_path.display());
+        total_cues += cues_written;
+        sum_ocr_runs += stats.ocr_runs;
+        sum_cache_hits += stats.cache_hits;
+        sum_objects += stats.objects_total;
+        sum_preproc += stats.preprocess_failures;
+        outputs.push(out_path);
+    }
+    let ocr_secs = t_ocr.elapsed().as_secs_f64();
 
     let total_secs = t0.elapsed().as_secs_f64();
     eprintln!(
-        "Done: {total_frames} display sets -> {} cues in {total_secs:.1}s (OCR: {ocr_secs:.1}s on {} objects)",
-        events.len(),
-        stats.ocr_runs
+        "Done: {total_frames} display sets -> {total_cues} cues in {total_secs:.1}s (OCR: {ocr_secs:.1}s on {sum_ocr_runs} objects)"
     );
     if cli.json {
         let stats = serde_json::json!({
             "input": cli.input.display().to_string(),
             "tracks": track_ids,
             "display_sets": total_frames,
-            "cues": events.len(),
-            "ocr_objects": stats.ocr_runs,
-            "ocr_cache_hits": stats.cache_hits,
-            "objects_rendered": stats.objects_total,
-            "preprocess_failures": stats.preprocess_failures,
+            "cues": total_cues,
+            "ocr_objects": sum_ocr_runs,
+            "ocr_cache_hits": sum_cache_hits,
+            "objects_rendered": sum_objects,
+            "preprocess_failures": sum_preproc,
             "extract_secs": extract_secs,
             "ocr_secs": ocr_secs,
             "total_secs": total_secs,
             "file_size_bytes": ex.file_size,
             "bytes_read": ex.bytes_read,
             "bytes_read_pct": read_pct,
-            "output": out_path.display().to_string(),
+            "output": outputs[0].display().to_string(),
+            "outputs": outputs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>(),
             "format": cli.format.as_str(),
         });
         println!("{}", serde_json::to_string_pretty(&stats)?);
     }
     Ok(())
+}
+
+/// `dir/name.ext` with `_suffix` inserted before the extension
+/// (`dir/name_suffix.ext`); falls back to `fallback_ext` when `path`
+/// has no extension.
+fn suffixed_path(path: &Path, suffix: &str, fallback_ext: &str) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "subtitles".into());
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !e.is_empty() && !s.is_empty() => (s.to_string(), e.to_string()),
+        _ => (file_name, fallback_ext.to_string()),
+    };
+    let parent = path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    parent.join(format!("{stem}_{suffix}.{ext}"))
 }
 
 fn print_tracks(input: &std::path::Path, tracks: &[TrackInfo]) {
