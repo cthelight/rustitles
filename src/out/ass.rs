@@ -49,7 +49,11 @@ pub fn render_ass(events: &[SubtitleEvent], play_res: (u16, u16)) -> String {
     );
     for ev in events {
         for o in ev.objects.iter().filter(|o| !o.text.trim().is_empty()) {
-            let fs = o.height.max(12) as u32;
+            let text = o.text.trim();
+            // The object's height spans all its lines; ASS font size is
+            // per-line, so divide (floor, min 12 to stay readable).
+            let lines = text.lines().filter(|l| !l.trim().is_empty()).count().max(1);
+            let fs = (o.height as u32 / lines as u32).max(12);
             let _ = writeln!(
                 out,
                 "Dialogue: 0,{},{},Default,,0,0,0,,{{\\fs{fs}\\pos({},{})}}{}",
@@ -57,7 +61,7 @@ pub fn render_ass(events: &[SubtitleEvent], play_res: (u16, u16)) -> String {
                 format_ass_time(ev.end_ms),
                 o.x,
                 o.y,
-                escape_ass(o.text.trim())
+                escape_ass(text)
             );
         }
     }
@@ -120,10 +124,23 @@ mod tests {
             &[ev(0.0, 1000.0, "line one\nline two", 0, 0, 20)],
             (1920, 1080),
         );
-        assert!(ass.contains("{\\fs20\\pos(0,0)}line one\\Nline two"));
+        // 20px object over 2 lines -> 10px per line, floored at 12.
+        assert!(ass.contains("{\\fs12\\pos(0,0)}line one\\Nline two"));
         assert_eq!(
             ass.lines().filter(|l| l.starts_with("Dialogue:")).count(),
             1
         );
+    }
+
+    #[test]
+    fn ass_font_size_is_per_line() {
+        let ass = render_ass(
+            &[ev(0.0, 1000.0, "line one\nline two", 0, 0, 80)],
+            (1920, 1080),
+        );
+        assert!(ass.contains("{\\fs40\\pos(0,0)}line one\\Nline two"));
+
+        let ass = render_ass(&[ev(0.0, 1000.0, "one line", 0, 0, 80)], (1920, 1080));
+        assert!(ass.contains("{\\fs80\\pos(0,0)}one line"));
     }
 }
