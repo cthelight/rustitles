@@ -136,6 +136,12 @@ pub fn process_sets<'a>(
                 });
                 continue;
             };
+            // Canvas position of the ink itself: the object is placed at
+            // (x, y), the crop window starts at (crop_x, crop_y) inside it,
+            // and the ink bounding box starts at (ink_x, ink_y) inside the
+            // crop. OCR text belongs at the ink's position.
+            let ix = obj.x.saturating_add(obj.crop_x).saturating_add(prepared.ink_x);
+            let iy = obj.y.saturating_add(obj.crop_y).saturating_add(prepared.ink_y);
             if let Some(dir) = &opts.debug_dir {
                 if debug_saved < DEBUG_FRAME_CAP {
                     let _ = std::fs::create_dir_all(dir);
@@ -160,20 +166,20 @@ pub fn process_sets<'a>(
             {
                 frames[frame_idx].objects.push(ObjectText {
                     text,
-                    x: obj.x,
-                    y: obj.y,
-                    width: obj.width,
-                    height: obj.height,
+                    x: ix,
+                    y: iy,
+                    width: prepared.ink_width,
+                    height: prepared.ink_height,
                     confidence,
                 });
                 continue;
             }
             pending.push(Pending {
                 frame_idx,
-                x: obj.x,
-                y: obj.y,
-                width: obj.width,
-                height: obj.height,
+                x: ix,
+                y: iy,
+                width: prepared.ink_width,
+                height: prepared.ink_height,
                 gray: Arc::new(prepared.data),
                 gw: prepared.width,
                 gh: prepared.height,
