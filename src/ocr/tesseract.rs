@@ -9,7 +9,7 @@ pub struct TesseractBackend {
 
 impl TesseractBackend {
     pub fn new(language: &str, tessdata: Option<&str>) -> Result<Self> {
-        let datapath = resolve_tessdata_dir(tessdata);
+        let datapath = resolve_tessdata_dir(tessdata, language);
         let api = TesseractAPI::new();
         api.init(datapath.as_path(), language).with_context(|| {
             format!(
@@ -80,25 +80,31 @@ impl TesseractBackend {
     }
 }
 
-fn resolve_tessdata_dir(override_dir: Option<&str>) -> PathBuf {
+fn resolve_tessdata_dir(override_dir: Option<&str>, language: &str) -> PathBuf {
     if let Some(dir) = override_dir {
         return PathBuf::from(dir);
     }
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = std::env::var("TESSDATA_PREFIX") {
-        return PathBuf::from(dir);
+        candidates.push(PathBuf::from(dir));
     }
-    let home = std::env::var("HOME").ok().map(PathBuf::from);
-    if let Some(home) = &home {
-        let candidate = home.join(".tesseract-rs").join("tessdata");
-        if candidate.join("eng.traineddata").exists() || candidate.exists() {
-            return candidate;
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".tesseract-rs").join("tessdata"));
+    }
+    candidates.push(PathBuf::from("/usr/share/tesseract/tessdata"));
+    // Prefer the first directory that actually has the requested language,
+    // so e.g. --lang fra works when the system tessdata has it but the
+    // home one only has eng.
+    for c in &candidates {
+        if c.join(format!("{language}.traineddata")).exists() {
+            return c.clone();
         }
     }
-    let system = PathBuf::from("/usr/share/tesseract/tessdata");
-    if system.exists() {
-        return system;
-    }
-    home.map(|h| h.join(".tesseract-rs").join("tessdata"))
+    // No candidate has the language; use the first existing directory so
+    // the init error names a sensible location.
+    candidates
+        .into_iter()
+        .find(|c| c.exists())
         .unwrap_or_else(|| PathBuf::from("tessdata"))
 }
 
@@ -180,16 +186,33 @@ mod tests {
 
     #[test]
     fn resolve_tessdata_respects_override() {
-        let p = resolve_tessdata_dir(Some("/tmp/somewhere"));
+        let p = resolve_tessdata_dir(Some("/tmp/somewhere"), "eng");
         assert_eq!(p, PathBuf::from("/tmp/somewhere"));
     }
 
     #[test]
     fn resolve_tessdata_falls_back_sensibly() {
-        let p = resolve_tessdata_dir(None);
+        let p = resolve_tessdata_dir(None, "eng");
         assert!(
             p.to_str().unwrap().contains("tessdata") || p.to_str().unwrap().contains("tesseract"),
             "unexpected tessdata dir: {p:?}"
         );
+    }
+
+    #[test]
+    fn resolve_tessdata_prefers_directory_containing_language() {
+        // Serialize env-mutating tests; the dir name contains "tessdata" so
+        // the fallback test's assertion stays valid even if it observes it.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("rustitles-tessdata-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("fra.traineddata"), []).unwrap();
+        std::env::set_var("TESSDATA_PREFIX", &dir);
+        let p = resolve_tessdata_dir(None, "fra");
+        std::env::remove_var("TESSDATA_PREFIX");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(p, dir);
     }
 }

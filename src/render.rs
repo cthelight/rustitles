@@ -14,10 +14,12 @@ pub struct RenderedObject {
     /// Size of the visible (cropped) region.
     pub width: u16,
     pub height: u16,
-    /// Grayscale ink image (w * h): opacity of the glyph at each pixel
-    /// (0 = transparent background, 255 = fully opaque text). Color is
-    /// intentionally dropped: OCR only needs glyph shape, and subtitle text
-    /// is most often white, so luminance alone would erase it.
+    /// Grayscale ink image (w * h): the alpha byte of the pixel's palette
+    /// entry (0 = transparent background, 255 = fully opaque glyph). Color
+    /// is intentionally dropped: OCR only needs glyph shape, and subtitle
+    /// text is most often white, so luminance alone would erase it.
+    /// Everything downstream (preprocess_for_ocr's inversion, the line-band
+    /// scan in the OCR backend) assumes this is opacity, not luminance.
     pub ink: Vec<u8>,
     /// Straight RGBA pixels (w * h * 4), for debug output. Only built when
     /// requested (see `Renderer::render`).

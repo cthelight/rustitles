@@ -56,7 +56,7 @@ struct Cli {
     #[arg(long)]
     end: Option<f64>,
 
-    /// Number of OCR worker threads (default: CPU count)
+    /// Number of OCR worker threads (default: min(CPU count, 8))
     #[arg(long)]
     workers: Option<usize>,
 
@@ -138,9 +138,11 @@ fn main() -> Result<()> {
         );
     }
 
+    // Tesseract init is heavy; past ~8 workers the pool no longer keeps up
+    // with the single rendering thread and just wastes memory.
     let workers = cli.workers.unwrap_or_else(|| {
         std::thread::available_parallelism()
-            .map(|n| n.get())
+            .map(|n| n.get().min(8))
             .unwrap_or(4)
     });
     // One engine per resolved language (tracks may differ).
