@@ -21,7 +21,7 @@ fn escape_ass(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '{' => out.push_str("\\{"),
             '}' => out.push_str("\\}"),
-            '\n' => out.push('\n'),
+            '\n' => out.push_str("\\N"),
             _ => out.push(c),
         }
     }
@@ -41,7 +41,7 @@ pub fn render_ass(events: &[SubtitleEvent], play_res: (u16, u16)) -> String {
     );
     let _ = write!(
         out,
-        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,5,10,10,10,1\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,7,10,10,10,1\n\n"
     );
     let _ = write!(
         out,
@@ -101,6 +101,8 @@ mod tests {
         let ass = render_ass(&[ev(1000.0, 4000.0, "Hello", 100, 900, 40)], (1920, 1080));
         assert!(ass.contains("PlayResX: 1920"));
         assert!(ass.contains("PlayResY: 1080"));
+        // Top-left alignment so \pos(x,y) matches the PGS object's top-left corner.
+        assert!(ass.contains("Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,7,10,10,10,1"));
         assert!(ass.contains(
             "Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,{\\fs40\\pos(100,900)}Hello"
         ));
@@ -110,5 +112,18 @@ mod tests {
     fn ass_escapes_braces() {
         let ass = render_ass(&[ev(0.0, 1000.0, "a{b}c\\d", 0, 0, 20)], (1920, 1080));
         assert!(ass.contains("a\\{b\\}c\\\\d"));
+    }
+
+    #[test]
+    fn ass_multiline_becomes_hard_break() {
+        let ass = render_ass(
+            &[ev(0.0, 1000.0, "line one\nline two", 0, 0, 20)],
+            (1920, 1080),
+        );
+        assert!(ass.contains("{\\fs20\\pos(0,0)}line one\\Nline two"));
+        assert_eq!(
+            ass.lines().filter(|l| l.starts_with("Dialogue:")).count(),
+            1
+        );
     }
 }
