@@ -47,6 +47,12 @@ pub struct Processed {
     pub frames: Vec<Frame>,
     pub video_size: Option<(u16, u16)>,
     pub stats: PipelineStats,
+    /// Display sets taken from the stream and rendered.
+    pub sets_consumed: usize,
+    /// Stream items that were errors (read/decode failures) and skipped.
+    pub skipped_sets: usize,
+    /// The last stream error, if any.
+    pub last_error: Option<String>,
 }
 
 /// Results for already-OCR'd bitmaps.
@@ -103,10 +109,11 @@ struct Pending {
 ///
 /// The main thread keeps rendering while workers OCR the previous batch:
 /// a batch is submitted as soon as it is full, and only collected once the
-/// next batch has been rendered (or the stream ends).
-pub fn process_sets<'a>(
+/// next batch has been rendered (or the stream ends). Stream errors are
+/// counted and skipped; a fatal error ends iteration on the next item.
+pub fn process_sets(
     engine: &Engine,
-    sets: impl Iterator<Item = &'a DisplaySet>,
+    sets: &mut dyn Iterator<Item = Result<DisplaySet, String>>,
     cache: &mut OcrCache,
     opts: &PipelineOptions,
 ) -> Result<Processed> {
@@ -117,10 +124,23 @@ pub fn process_sets<'a>(
     let mut inflight: Option<(Batch, Vec<Pending>)> = None;
     let mut debug_saved = 0usize;
     let mut last_report = Instant::now();
-    let total = sets.size_hint().0;
+    let mut sets_consumed = 0usize;
+    let mut skipped_sets = 0usize;
+    let mut last_error: Option<String> = None;
+    let total = sets.size_hint().0.max(1);
 
-    for (i, set) in sets.enumerate() {
-        let Some(rendered) = renderer.render(set, opts.debug_dir.is_some()) else {
+    for item in sets {
+        let set = match item {
+            Ok(set) => set,
+            Err(e) => {
+                skipped_sets += 1;
+                last_error = Some(e);
+                continue;
+            }
+        };
+        sets_consumed += 1;
+        let i = sets_consumed;
+        let Some(rendered) = renderer.render(&set, opts.debug_dir.is_some()) else {
             continue;
         };
         if rendered.objects.is_empty() {
@@ -237,6 +257,9 @@ pub fn process_sets<'a>(
         frames,
         video_size: renderer.video_size(),
         stats,
+        sets_consumed,
+        skipped_sets,
+        last_error,
     })
 }
 

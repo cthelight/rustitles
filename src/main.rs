@@ -5,10 +5,9 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
-use libpgs::pgs::DisplaySet;
 
 use rustitles::events::{build_events, Frame};
-use rustitles::extract::{extract_display_sets, list_tracks, select_track, TrackInfo};
+use rustitles::extract::{select_track, Source, TrackInfo};
 use rustitles::ocr::{Engine, EngineConfig};
 use rustitles::out::{ass, srt};
 use rustitles::pipeline::{process_sets, OcrCache, PipelineOptions, DEFAULT_BATCH};
@@ -60,6 +59,11 @@ struct Cli {
     #[arg(long)]
     workers: Option<usize>,
 
+    /// Parallel file handles for reading subtitle blocks (default: min(CPU count, 8)).
+    /// Only meaningful for MKV files with a cue table.
+    #[arg(long)]
+    read_workers: Option<usize>,
+
     /// Directory to dump rendered object PNGs for debugging
     #[arg(long)]
     debug_dir: Option<PathBuf>,
@@ -95,48 +99,32 @@ impl Format {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let tracks = list_tracks(&cli.input)?;
+    let t0 = Instant::now();
+    let source = Source::open(&cli.input)
+        .with_context(|| format!("failed to open {}", cli.input.display()))?;
+    let tracks = source.tracks();
+
     if cli.list {
-        print_tracks(&cli.input, &tracks);
+        print_tracks(&cli.input, tracks);
         return Ok(());
     }
 
     let track_ids: Vec<u32> = match &cli.track {
-        Some(ids) => ids.clone(),
+        Some(ids) => {
+            if ids
+                .iter()
+                .any(|id| !tracks.iter().any(|t| t.track_id == *id))
+            {
+                let available: Vec<u32> = tracks.iter().map(|t| t.track_id).collect();
+                bail!("unknown track(s) in {:?}; available: {:?}", ids, available);
+            }
+            ids.clone()
+        }
         None => {
-            let t = select_track(&tracks)?;
+            let t = select_track(tracks)?;
             vec![t.track_id]
         }
     };
-
-    let t0 = Instant::now();
-    eprintln!("Extracting PGS data (track(s) {:?})...", track_ids);
-    let ex = extract_display_sets(&cli.input, &track_ids, cli.start, cli.end)
-        .with_context(|| format!("failed to extract from {}", cli.input.display()))?;
-    let extract_secs = t0.elapsed().as_secs_f64();
-    if ex.sets.is_empty() {
-        bail!("no display sets found (empty track or time range outside content)");
-    }
-    let total_frames = ex.sets.len();
-    let read_pct = if ex.file_size > 0 {
-        ex.bytes_read as f64 * 100.0 / ex.file_size as f64
-    } else {
-        0.0
-    };
-    eprintln!(
-        "Extracted {total_frames} display sets in {extract_secs:.2}s \
-         (read {:.1} MB of {:.1} MB, {:.2}%)",
-        ex.bytes_read as f64 / 1e6,
-        ex.file_size as f64 / 1e6,
-        read_pct
-    );
-    if !ex.errors.is_empty() {
-        eprintln!(
-            "warning: skipped {} unreadable display set(s), last error: {}",
-            ex.errors.len(),
-            ex.errors.last().map_or("?", |e| e.as_str())
-        );
-    }
 
     // Tesseract init is heavy; past ~8 workers the pool no longer keeps up
     // with the single rendering thread and just wastes memory.
@@ -145,22 +133,16 @@ fn main() -> Result<()> {
             .map(|n| n.get().min(8))
             .unwrap_or(4)
     });
+    let read_workers = cli.read_workers.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4)
+    });
     // One engine per resolved language (tracks may differ).
     let mut engines: HashMap<String, Engine> = HashMap::new();
-
     let mut ocr_cache = OcrCache::default();
 
-    // Group display sets by track, preserving first-seen order.
-    let mut track_order: Vec<u32> = Vec::new();
-    let mut by_track: HashMap<u32, Vec<&DisplaySet>> = HashMap::new();
-    for (tid, set) in &ex.sets {
-        let v = by_track.entry(*tid).or_default();
-        if v.is_empty() {
-            track_order.push(*tid);
-        }
-        v.push(set);
-    }
-    let multi = track_order.len() > 1;
+    let multi = track_ids.len() > 1;
     let suffix_for = |tid: u32| -> String {
         let lang = tracks
             .iter()
@@ -168,7 +150,7 @@ fn main() -> Result<()> {
             .and_then(|t| t.language.clone())
             .filter(|l| !l.is_empty());
         if let Some(l) = &lang {
-            let sharing = track_order
+            let sharing = track_ids
                 .iter()
                 .filter(|&&id| {
                     tracks
@@ -194,23 +176,33 @@ fn main() -> Result<()> {
 
     let t_ocr = Instant::now();
     let mut outputs: Vec<PathBuf> = Vec::new();
+    let mut total_sets = 0usize;
+    let mut total_skipped = 0usize;
     let mut total_cues = 0usize;
     let mut sum_ocr_runs = 0usize;
     let mut sum_cache_hits = 0usize;
     let mut sum_objects = 0usize;
     let mut sum_preproc = 0usize;
+    let mut bytes_read = 0u64;
     let mut play_res: (u16, u16) = (1920, 1080);
     let mut track_langs: Vec<String> = Vec::new();
 
-    for tid in &track_order {
-        let sets = &by_track[tid];
+    for tid in &track_ids {
+        // Skip tracks with zero cues in range before paying for OCR init.
+        let estimated = source.estimate_sets(*tid, cli.start, cli.end);
+        if estimated == Some(0) {
+            eprintln!("Track {tid}: no cues in range, skipping");
+            continue;
+        }
         if multi {
             eprintln!(
-                "Track {tid} ({}): {} display sets",
+                "Track {tid} ({}): {} display sets expected",
                 suffix_for(*tid),
-                sets.len()
+                estimated
+                    .map_or("count unknown".to_string(), |n| n.to_string())
             );
         }
+
         let suffix = suffix_for(*tid);
         let out_path = if multi {
             match &cli.output {
@@ -237,8 +229,7 @@ fn main() -> Result<()> {
                 let track_lang = tracks
                     .iter()
                     .find(|t| t.track_id == *tid)
-                    .and_then(|t| t.language.clone())
-                    .or_else(|| ex.language.clone());
+                    .and_then(|t| t.language.clone());
                 match track_lang.as_deref().and_then(tess_language_for) {
                     Some(l) => l.to_string(),
                     None => {
@@ -263,12 +254,13 @@ fn main() -> Result<()> {
             engines.insert(lang.clone(), e);
             engines.get(&lang).unwrap()
         };
-        track_langs.push(lang);
+        track_langs.push(lang.clone());
 
+        let mut stream = source.pull(*tid, cli.start, cli.end, read_workers);
         let hits_before = ocr_cache.hits();
         let processed = process_sets(
             engine,
-            sets.iter().copied(),
+            &mut stream,
             &mut ocr_cache,
             &PipelineOptions {
                 debug_dir,
@@ -277,8 +269,34 @@ fn main() -> Result<()> {
             },
         )
         .with_context(|| format!("rendering/OCR pipeline failed for track {tid}"))?;
+        let sstats = stream.stats();
+        bytes_read += sstats.bytes_read;
+        total_skipped += processed.skipped_sets;
+        if processed.skipped_sets > 0 {
+            eprintln!(
+                "warning: track {tid} skipped {} unreadable set(s), last error: {}",
+                processed.skipped_sets,
+                processed.last_error.unwrap_or_else(|| "?".into())
+            );
+        }
+        if processed.sets_consumed == 0 {
+            eprintln!("Track {tid}: no display sets produced, skipping output");
+            continue;
+        }
+        total_sets += processed.sets_consumed;
         let mut stats = processed.stats;
         stats.cache_hits = ocr_cache.hits() - hits_before;
+        eprintln!(
+            "Track {tid}: {} display sets (read {:.1} MB of {:.1} MB, {:.2}%)",
+            processed.sets_consumed,
+            sstats.bytes_read as f64 / 1e6,
+            source.file_size() as f64 / 1e6,
+            if source.file_size() > 0 {
+                sstats.bytes_read as f64 * 100.0 / source.file_size() as f64
+            } else {
+                0.0
+            }
+        );
 
         let mut frames = processed.frames;
         // Drop objects below the confidence threshold, then frames without text.
@@ -311,29 +329,44 @@ fn main() -> Result<()> {
         outputs.push(out_path);
     }
     let ocr_secs = t_ocr.elapsed().as_secs_f64();
-
     let total_secs = t0.elapsed().as_secs_f64();
+
+    if total_sets == 0 {
+        bail!("no display sets found (empty track or time range outside content)");
+    }
+
+    let read_pct = if source.file_size() > 0 {
+        bytes_read as f64 * 100.0 / source.file_size() as f64
+    } else {
+        0.0
+    };
     eprintln!(
-        "Done: {total_frames} display sets -> {total_cues} cues in {total_secs:.1}s (OCR: {ocr_secs:.1}s on {sum_ocr_runs} objects)"
+        "Done: {total_sets} display sets -> {total_cues} cues in {total_secs:.1}s \
+         (OCR: {ocr_secs:.1}s on {sum_ocr_runs} objects; \
+         read {:.1} MB of {:.1} MB, {:.2}%)",
+        bytes_read as f64 / 1e6,
+        source.file_size() as f64 / 1e6,
+        read_pct
     );
     if cli.json {
         let stats = serde_json::json!({
             "input": cli.input.display().to_string(),
             "tracks": track_ids,
-            "display_sets": total_frames,
-            "skipped_sets": ex.errors.len(),
+            "display_sets": total_sets,
+            "skipped_sets": total_skipped,
             "cues": total_cues,
             "ocr_objects": sum_ocr_runs,
             "ocr_cache_hits": sum_cache_hits,
             "objects_rendered": sum_objects,
             "preprocess_failures": sum_preproc,
-            "extract_secs": extract_secs,
             "ocr_secs": ocr_secs,
             "total_secs": total_secs,
-            "file_size_bytes": ex.file_size,
-            "bytes_read": ex.bytes_read,
+            "file_size_bytes": source.file_size(),
+            "bytes_read": bytes_read,
             "bytes_read_pct": read_pct,
-            "output": outputs[0].display().to_string(),
+            "read_workers": read_workers,
+            "ocr_workers": workers,
+            "output": outputs.first().map(|p| p.display().to_string()),
             "outputs": outputs
                 .iter()
                 .map(|p| p.display().to_string())

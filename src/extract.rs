@@ -1,8 +1,15 @@
-use std::path::Path;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
 
 use anyhow::{bail, Context, Result};
 use libpgs::pgs::DisplaySet;
-use libpgs::{Extractor, PgsTrackInfo, TrackDisplaySet};
+use libpgs::{Extractor, PgsTrackInfo};
+
+use crate::mkvpull::{MkvPuller, BATCH_SIZE};
 
 #[derive(Debug, Clone)]
 pub struct TrackInfo {
@@ -27,11 +34,6 @@ impl From<&PgsTrackInfo> for TrackInfo {
     }
 }
 
-pub fn list_tracks(path: &Path) -> Result<Vec<TrackInfo>> {
-    let ex = Extractor::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    Ok(ex.tracks().iter().map(TrackInfo::from).collect())
-}
-
 pub fn select_track(tracks: &[TrackInfo]) -> Result<TrackInfo> {
     if tracks.is_empty() {
         bail!("no PGS subtitle tracks found in the file");
@@ -52,49 +54,298 @@ pub fn select_track(tracks: &[TrackInfo]) -> Result<TrackInfo> {
     );
 }
 
-pub struct Extraction {
-    pub sets: Vec<(u32, DisplaySet)>,
-    pub language: Option<String>,
+/// One-way message from a reader thread to the consuming pipeline.
+pub enum BatchMsg {
+    /// A batch of display sets in presentation order. `bytes_read` is the
+    /// cumulative absolute number of bytes read from the file so far by
+    /// this reader (metadata + data).
+    Batch {
+        sets: Vec<DisplaySet>,
+        bytes_read: u64,
+        errors: Vec<String>,
+    },
+    /// Unrecoverable reader failure; no further batches will arrive.
+    Fatal(String),
+}
+
+/// I/O counters maintained by [`ChannelStream`] as batches arrive.
+#[derive(Default)]
+pub struct StreamStats {
     pub file_size: u64,
     pub bytes_read: u64,
-    /// Read failures encountered and skipped (one entry per corrupt set).
+    /// Display sets delivered (Ok items).
+    pub sets: usize,
+    /// Read/decode failures encountered and skipped.
     pub errors: Vec<String>,
 }
 
-pub fn extract_display_sets(
-    path: &Path,
-    track_ids: &[u32],
+/// Iterator over display sets produced by a background reader thread.
+///
+/// Batches arrive one or two ahead of consumption, so NFS reads of the next
+/// batch overlap with OCR of the current one. Dropping the stream signals
+/// the producer to stop reading.
+pub struct ChannelStream {
+    rx: Option<mpsc::Receiver<BatchMsg>>,
+    pending: VecDeque<Result<DisplaySet, String>>,
+    stats: StreamStats,
+    total_upper: usize,
+    served: usize,
+    fatal: Option<String>,
+}
+
+impl ChannelStream {
+    pub fn new(rx: mpsc::Receiver<BatchMsg>, file_size: u64, total_upper: usize) -> Self {
+        Self {
+            rx: Some(rx),
+            pending: VecDeque::new(),
+            stats: StreamStats {
+                file_size,
+                ..Default::default()
+            },
+            total_upper,
+            served: 0,
+            fatal: None,
+        }
+    }
+
+    pub fn fatal(file_size: u64, msg: String) -> Self {
+        Self {
+            rx: None,
+            pending: VecDeque::new(),
+            stats: StreamStats {
+                file_size,
+                ..Default::default()
+            },
+            total_upper: 0,
+            served: 0,
+            fatal: Some(msg),
+        }
+    }
+
+    pub fn stats(&self) -> &StreamStats {
+        &self.stats
+    }
+}
+
+impl Iterator for ChannelStream {
+    type Item = Result<DisplaySet, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(msg) = self.fatal.take() {
+            return Some(Err(msg));
+        }
+        loop {
+            if let Some(item) = self.pending.pop_front() {
+                self.served += 1;
+                if item.is_ok() {
+                    self.stats.sets += 1;
+                }
+                return Some(item);
+            }
+            let Some(rx) = &self.rx else {
+                return None;
+            };
+            match rx.recv() {
+                Ok(BatchMsg::Batch {
+                    sets,
+                    bytes_read,
+                    errors,
+                }) => {
+                    self.stats.bytes_read = bytes_read.max(self.stats.bytes_read);
+                    self.stats.errors.extend(errors.iter().cloned());
+                    self.pending.extend(sets.into_iter().map(Ok));
+                    // Surface read failures as Err items too, so consumers
+                    // count them as skipped sets (position is approximate).
+                    self.pending.extend(errors.into_iter().map(Err));
+                }
+                Ok(BatchMsg::Fatal(msg)) => {
+                    self.rx = None;
+                    self.fatal = Some(msg);
+                }
+                Err(_) => {
+                    // Channel closed: the producer finished (or died).
+                    self.rx = None;
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.total_upper == 0 {
+            (0, None)
+        } else {
+            (self.total_upper.saturating_sub(self.served), Some(self.total_upper))
+        }
+    }
+}
+
+/// An opened subtitle source: either an MKV with a parsed cue table (fast
+/// parallel random reads) or a generic container (sequential extraction via
+/// libpgs).
+pub struct Source {
+    path: PathBuf,
+    tracks: Vec<TrackInfo>,
+    file_size: u64,
+    mkv: Option<MkvPuller>,
+}
+
+impl Source {
+    /// Open the file, detect the format, and parse track metadata.
+    ///
+    /// Matroska files get their cue table parsed once up front; if that
+    /// fails (or the file is not Matroska) extraction falls back to libpgs'
+    /// sequential extractor.
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let mut magic = [0u8; 4];
+        let is_ebml = file.read_exact(&mut magic).is_ok() && magic == [0x1A, 0x45, 0xDF, 0xA3];
+
+        if is_ebml {
+            if let Ok(puller) = MkvPuller::open(path) {
+                return Ok(Self {
+                    path: path.to_path_buf(),
+                    tracks: puller.tracks().to_vec(),
+                    file_size: puller.file_size(),
+                    mkv: Some(puller),
+                });
+            }
+            // Matroska without usable cue metadata — fall back below.
+        }
+
+        let ex =
+            Extractor::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let tracks = ex.tracks().iter().map(TrackInfo::from).collect();
+        Ok(Self {
+            path: path.to_path_buf(),
+            tracks,
+            file_size: ex.stats().file_size,
+            mkv: None,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn tracks(&self) -> &[TrackInfo] {
+        &self.tracks
+    }
+
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    /// Upper bound on the number of display sets `track_id` will yield,
+    /// when known (cue count for MKV). `None` for sequential sources.
+    pub fn estimate_sets(
+        &self,
+        track_id: u32,
+        start_ms: Option<f64>,
+        end_ms: Option<f64>,
+    ) -> Option<usize> {
+        match &self.mkv {
+            Some(p) => {
+                let n = p.cue_count(track_id, start_ms, end_ms);
+                if n > 0 {
+                    Some(n)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Stream `track_id`'s display sets in presentation order, read by a
+    /// background thread with up to `read_workers` parallel file handles.
+    pub fn pull(
+        &self,
+        track_id: u32,
+        start_ms: Option<f64>,
+        end_ms: Option<f64>,
+        read_workers: usize,
+    ) -> ChannelStream {
+        match &self.mkv {
+            Some(p) if p.cue_count(track_id, start_ms, end_ms) > 0 => {
+                p.pull(track_id, start_ms, end_ms, read_workers)
+            }
+            // Sequential source, or this track has no cues: one background
+            // thread driving libpgs' extractor, still one batch ahead of OCR.
+            _ => legacy_stream(self.path.clone(), track_id, start_ms, end_ms),
+        }
+    }
+}
+
+pub fn list_tracks(path: &Path) -> Result<Vec<TrackInfo>> {
+    Ok(Source::open(path)?.tracks().to_vec())
+}
+
+/// Background producer for non-cue sources (M2TS/SUP, or MKV without cues).
+fn legacy_stream(
+    path: PathBuf,
+    track_id: u32,
     start_ms: Option<f64>,
     end_ms: Option<f64>,
-) -> Result<Extraction> {
-    let mut ex = Extractor::open(path)
-        .with_context(|| format!("failed to open {}", path.display()))?
-        .with_track_filter(track_ids)
-        .with_time_range(start_ms, end_ms);
-
-    let mut sets: Vec<(u32, DisplaySet)> = Vec::new();
-    let mut language: Option<String> = None;
-    let mut errors: Vec<String> = Vec::new();
-    for item in &mut ex {
-        let tds: TrackDisplaySet = match item {
-            Ok(tds) => tds,
-            Err(e) => {
-                // Skip corrupt sets instead of aborting the whole run.
-                errors.push(e.to_string());
-                continue;
-            }
-        };
-        if language.is_none() {
-            language = tds.language.clone();
+) -> ChannelStream {
+    let ex = match Extractor::open(&path) {
+        Ok(ex) => ex,
+        Err(e) => {
+            return ChannelStream::fatal(
+                0,
+                format!("failed to open {}: {e}", path.display()),
+            )
         }
-        sets.push((tds.track_id, tds.display_set));
+    };
+    let file_size = ex.stats().file_size;
+    let (tx, rx) = mpsc::sync_channel(2);
+
+    let spawned = thread::Builder::new()
+        .name(format!("rustitles-read-t{track_id}"))
+        .spawn(move || {
+            let mut ex = ex
+                .with_history(false)
+                .with_track_filter(&[track_id])
+                .with_time_range(start_ms, end_ms);
+            let mut pending: Vec<DisplaySet> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+
+            while let Some(item) = ex.next() {
+                match item {
+                    Ok(tds) => pending.push(tds.display_set),
+                    Err(e) => errors.push(e.to_string()),
+                }
+                if (pending.len() >= BATCH_SIZE || errors.len() >= 8)
+                    && !flush_batch(&tx, &ex, &mut pending, &mut errors)
+                {
+                    return;
+                }
+            }
+            let _ = flush_batch(&tx, &ex, &mut pending, &mut errors);
+        });
+
+    match spawned {
+        Ok(_) => ChannelStream::new(rx, file_size, 0),
+        Err(e) => ChannelStream::fatal(
+            file_size,
+            format!("failed to spawn reader thread: {e}"),
+        ),
     }
-    let stats = ex.stats().clone();
-    Ok(Extraction {
-        sets,
-        language,
-        file_size: stats.file_size,
-        bytes_read: stats.bytes_read,
-        errors,
+}
+
+fn flush_batch(
+    tx: &mpsc::SyncSender<BatchMsg>,
+    ex: &Extractor,
+    pending: &mut Vec<DisplaySet>,
+    errors: &mut Vec<String>,
+) -> bool {
+    if pending.is_empty() && errors.is_empty() {
+        return true;
+    }
+    tx.send(BatchMsg::Batch {
+        sets: std::mem::take(pending),
+        bytes_read: ex.stats().bytes_read,
+        errors: std::mem::take(errors),
     })
+    .is_ok()
 }

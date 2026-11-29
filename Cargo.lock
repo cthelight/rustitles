@@ -1192,6 +1192,7 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "clap",
+ "flate2",
  "image",
  "libpgs",
  "serde_json",

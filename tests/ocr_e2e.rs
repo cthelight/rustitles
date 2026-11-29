@@ -145,9 +145,10 @@ fn ocr_roundtrip_recognizes_rendered_text() {
         make_set(3000.0, &pixels, w, h),
     ];
     let mut cache = OcrCache::default();
+    let mut it = sets.iter().cloned().map(Ok);
     let processed = process_sets(
         &engine,
-        sets.iter(),
+        &mut it,
         &mut cache,
         &PipelineOptions {
             batch_size: 1,
