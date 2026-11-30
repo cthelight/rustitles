@@ -53,6 +53,12 @@ pub struct Processed {
     pub skipped_sets: usize,
     /// The last stream error, if any.
     pub last_error: Option<String>,
+    /// Time spent blocked waiting for the reader to deliver sets.
+    pub feed_wait_secs: f64,
+    /// Time spent rendering + preprocessing (main thread).
+    pub render_secs: f64,
+    /// Time spent in engine.collect waiting for OCR results.
+    pub ocr_wait_secs: f64,
 }
 
 /// Results for already-OCR'd bitmaps.
@@ -127,9 +133,18 @@ pub fn process_sets(
     let mut sets_consumed = 0usize;
     let mut skipped_sets = 0usize;
     let mut last_error: Option<String> = None;
+    let mut feed_wait = 0f64;
+    let mut render_secs = 0f64;
+    let mut ocr_wait = 0f64;
     let total = sets.size_hint().0.max(1);
 
-    for item in sets {
+    loop {
+        let next_t0 = Instant::now();
+        let Some(item) = sets.next() else {
+            feed_wait += next_t0.elapsed().as_secs_f64();
+            break;
+        };
+        feed_wait += next_t0.elapsed().as_secs_f64();
         let set = match item {
             Ok(set) => set,
             Err(e) => {
@@ -140,7 +155,9 @@ pub fn process_sets(
         };
         sets_consumed += 1;
         let i = sets_consumed;
+        let render_t0 = Instant::now();
         let Some(rendered) = renderer.render(&set, opts.debug_dir.is_some()) else {
+            render_secs += render_t0.elapsed().as_secs_f64();
             continue;
         };
         if rendered.objects.is_empty() {
@@ -215,10 +232,14 @@ pub fn process_sets(
                 gh: prepared.height,
             });
         }
+        render_secs += render_t0.elapsed().as_secs_f64();
 
         if pending.len() >= opts.batch_size.max(1) {
             if let Some((batch, prev)) = inflight.take() {
-                apply(&mut frames, &prev, engine.collect(batch)?, cache)?;
+                let collect_t0 = Instant::now();
+                let outcomes = engine.collect(batch)?;
+                ocr_wait += collect_t0.elapsed().as_secs_f64();
+                apply(&mut frames, &prev, outcomes, cache)?;
                 stats.ocr_runs += prev.len();
             }
             inflight = Some(submit(engine, &mut pending)?);
@@ -243,12 +264,18 @@ pub fn process_sets(
     // At the end of the stream there can be a submitted-but-uncollected
     // batch AND a trailing partial batch; both must be collected.
     if let Some((batch, prev)) = inflight.take() {
-        apply(&mut frames, &prev, engine.collect(batch)?, cache)?;
+        let collect_t0 = Instant::now();
+        let outcomes = engine.collect(batch)?;
+        ocr_wait += collect_t0.elapsed().as_secs_f64();
+        apply(&mut frames, &prev, outcomes, cache)?;
         stats.ocr_runs += prev.len();
     }
     if !pending.is_empty() {
         let (batch, drained) = submit(engine, &mut pending)?;
-        apply(&mut frames, &drained, engine.collect(batch)?, cache)?;
+        let collect_t0 = Instant::now();
+        let outcomes = engine.collect(batch)?;
+        ocr_wait += collect_t0.elapsed().as_secs_f64();
+        apply(&mut frames, &drained, outcomes, cache)?;
         stats.ocr_runs += drained.len();
     }
     stats.cache_hits = cache.hits();
@@ -260,6 +287,9 @@ pub fn process_sets(
         sets_consumed,
         skipped_sets,
         last_error,
+        feed_wait_secs: feed_wait,
+        render_secs,
+        ocr_wait_secs: ocr_wait,
     })
 }
 

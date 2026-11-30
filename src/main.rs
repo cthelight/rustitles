@@ -100,8 +100,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let t0 = Instant::now();
+    let t_open = Instant::now();
     let source = Source::open(&cli.input)
         .with_context(|| format!("failed to open {}", cli.input.display()))?;
+    let open_secs = t_open.elapsed().as_secs_f64();
     let tracks = source.tracks();
 
     if cli.list {
@@ -187,6 +189,13 @@ fn main() -> Result<()> {
     let mut sum_objects = 0usize;
     let mut sum_preproc = 0usize;
     let mut bytes_read = 0u64;
+    let mut physical_bytes = 0u64;
+    let mut read_calls = 0u64;
+    let mut read_wall_secs = 0f64;
+    let mut feed_wait_secs = 0f64;
+    let mut render_secs = 0f64;
+    let mut ocr_wait_secs = 0f64;
+    let mut engine_init_secs = 0f64;
     let mut play_res: (u16, u16) = (1920, 1080);
     let mut track_langs: Vec<String> = Vec::new();
 
@@ -248,12 +257,14 @@ fn main() -> Result<()> {
         let engine = if engines.contains_key(&lang) {
             engines.get(&lang).unwrap()
         } else {
+            let init_t0 = Instant::now();
             let e = Engine::new(EngineConfig {
                 language: lang.clone(),
                 workers,
                 tessdata: cli.tessdata.clone(),
             })
             .with_context(|| format!("failed to initialize OCR engine for language '{lang}'"))?;
+            engine_init_secs += init_t0.elapsed().as_secs_f64();
             engines.insert(lang.clone(), e);
             engines.get(&lang).unwrap()
         };
@@ -274,7 +285,26 @@ fn main() -> Result<()> {
         .with_context(|| format!("rendering/OCR pipeline failed for track {tid}"))?;
         let sstats = stream.stats();
         bytes_read += sstats.bytes_read;
+        physical_bytes += sstats.physical_bytes;
+        read_calls += sstats.read_calls;
+        read_wall_secs += sstats.read_wall_secs;
+        feed_wait_secs += processed.feed_wait_secs;
+        render_secs += processed.render_secs;
+        ocr_wait_secs += processed.ocr_wait_secs;
         total_skipped += processed.skipped_sets;
+        if cli.verbose {
+            eprintln!(
+                "  track {tid} timing: read_wall={:.2}s ({:.1} MB in {} reads / logical {:.1} MB) \
+                 feed_wait={:.2}s render={:.2}s ocr_collect={:.2}s",
+                sstats.read_wall_secs,
+                sstats.physical_bytes as f64 / 1e6,
+                sstats.read_calls,
+                sstats.bytes_read as f64 / 1e6,
+                processed.feed_wait_secs,
+                processed.render_secs,
+                processed.ocr_wait_secs
+            );
+        }
         if processed.skipped_sets > 0 {
             eprintln!(
                 "warning: track {tid} skipped {} unreadable set(s), last error: {}",
@@ -351,6 +381,15 @@ fn main() -> Result<()> {
         source.file_size() as f64 / 1e6,
         read_pct
     );
+    if cli.verbose {
+        eprintln!(
+            "timing: open={open_secs:.2}s engine_init={engine_init_secs:.2}s \
+             read_wall={read_wall_secs:.2}s (physical {:.1} MB in {read_calls} reads / logical {:.1} MB) \
+             feed_wait={feed_wait_secs:.2}s render={render_secs:.2}s ocr_collect={ocr_wait_secs:.2}s",
+            physical_bytes as f64 / 1e6,
+            bytes_read as f64 / 1e6
+        );
+    }
     if cli.json {
         let stats = serde_json::json!({
             "input": cli.input.display().to_string(),
@@ -367,6 +406,14 @@ fn main() -> Result<()> {
             "file_size_bytes": source.file_size(),
             "bytes_read": bytes_read,
             "bytes_read_pct": read_pct,
+            "physical_bytes_read": physical_bytes,
+            "read_calls": read_calls,
+            "open_secs": open_secs,
+            "engine_init_secs": engine_init_secs,
+            "read_wall_secs": read_wall_secs,
+            "feed_wait_secs": feed_wait_secs,
+            "render_secs": render_secs,
+            "ocr_collect_secs": ocr_wait_secs,
             "read_workers": read_workers,
             "ocr_workers": workers,
             "output": outputs.first().map(|p| p.display().to_string()),

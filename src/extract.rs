@@ -58,10 +58,15 @@ pub fn select_track(tracks: &[TrackInfo]) -> Result<TrackInfo> {
 pub enum BatchMsg {
     /// A batch of display sets in presentation order. `bytes_read` is the
     /// cumulative absolute number of bytes read from the file so far by
-    /// this reader (metadata + data).
+    /// this reader (metadata + data). `physical_bytes` is the cumulative
+    /// bytes actually pulled from the file (includes buffer overfetch),
+    /// and `read_wall_secs` the cumulative wall time spent reading.
     Batch {
         sets: Vec<DisplaySet>,
         bytes_read: u64,
+        physical_bytes: u64,
+        read_calls: u64,
+        read_wall_secs: f64,
         errors: Vec<String>,
     },
     /// Unrecoverable reader failure; no further batches will arrive.
@@ -73,6 +78,12 @@ pub enum BatchMsg {
 pub struct StreamStats {
     pub file_size: u64,
     pub bytes_read: u64,
+    /// Bytes actually pulled from the file (>= bytes_read: buffer overfetch).
+    pub physical_bytes: u64,
+    /// Read syscalls issued (metadata + data).
+    pub read_calls: u64,
+    /// Wall time the reader threads spent in file I/O batches.
+    pub read_wall_secs: f64,
     /// Display sets delivered (Ok items).
     pub sets: usize,
     /// Read/decode failures encountered and skipped.
@@ -149,9 +160,15 @@ impl Iterator for ChannelStream {
                 Ok(BatchMsg::Batch {
                     sets,
                     bytes_read,
+                    physical_bytes,
+                    read_calls,
+                    read_wall_secs,
                     errors,
                 }) => {
                     self.stats.bytes_read = bytes_read.max(self.stats.bytes_read);
+                    self.stats.physical_bytes = physical_bytes.max(self.stats.physical_bytes);
+                    self.stats.read_calls = read_calls.max(self.stats.read_calls);
+                    self.stats.read_wall_secs = read_wall_secs.max(self.stats.read_wall_secs);
                     self.stats.errors.extend(errors.iter().cloned());
                     self.pending.extend(sets.into_iter().map(Ok));
                     // Surface read failures as Err items too, so consumers
@@ -341,6 +358,9 @@ fn flush_batch(
     tx.send(BatchMsg::Batch {
         sets: std::mem::take(pending),
         bytes_read: ex.stats().bytes_read,
+        physical_bytes: ex.stats().bytes_read,
+        read_calls: 0,
+        read_wall_secs: 0.0,
         errors: std::mem::take(errors),
     })
     .is_ok()

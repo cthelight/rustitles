@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::Instant;
 use std::thread;
 
 use anyhow::{bail, Context, Result};
@@ -45,6 +46,135 @@ const METADATA_BUF_SIZE: usize = 1024 * 1024;
 /// memory on NFS.
 pub const BATCH_SIZE: usize = 256;
 
+/// Counters shared with a [`CountingReader`] so the owner can read the
+/// totals after the reader has been moved into a `SeekBufReader`.
+#[derive(Default)]
+struct IoCounters {
+    physical: std::sync::atomic::AtomicU64,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl IoCounters {
+    fn physical(&self) -> u64 {
+        self.physical.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Per-IO trace, enabled by `RUSTITLES_IO_TRACE=<path>`. Every read/seek
+/// from every [`CountingReader`] appends one line:
+/// `t=<mono_ns> tid=<tid> op=<read|seek> off=<off> len=<len> got=<got> dur_ns=<dur>`
+/// This bypasses strace (which drops syscalls and adds stop overhead under
+/// multi-threaded load) to give accurate per-worker read timing.
+fn io_trace_line(line: std::fmt::Arguments) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use std::io::Write;
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static TRACER: OnceLock<std::sync::Mutex<Option<File>>> = OnceLock::new();
+    let guard = TRACER.get_or_init(|| {
+        let f = std::env::var("RUSTITLES_IO_TRACE")
+            .ok()
+            .and_then(|p| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .ok()
+            });
+        if f.is_some() {
+            ENABLED.store(true, Ordering::Relaxed);
+        }
+        std::sync::Mutex::new(f)
+    });
+    if !ENABLED.load(Ordering::Relaxed) {
+        return; // fast path: tracing disabled
+    }
+    let mut g = guard.lock().unwrap();
+    if let Some(f) = g.as_mut() {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// File wrapper that counts the bytes actually pulled from disk (i.e. the
+/// `BufReader` refills, not just the logically consumed bytes) plus the
+/// number of read calls.
+struct CountingReader {
+    inner: File,
+    counters: std::sync::Arc<IoCounters>,
+    pos: u64,
+}
+
+impl CountingReader {
+    fn new(file: File) -> (Self, std::sync::Arc<IoCounters>) {
+        let counters = std::sync::Arc::new(IoCounters::default());
+        (
+            Self {
+                inner: file,
+                counters: counters.clone(),
+                pos: 0,
+            },
+            counters,
+        )
+    }
+}
+
+impl Read for CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let t0 = std::time::Instant::now();
+        let n = self.inner.read(buf)?;
+        let dur = t0.elapsed().as_nanos() as u64;
+        self.counters
+            .physical
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        self.counters
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pos += n as u64;
+        io_trace_line(
+            format_args!(
+                "t={} tid={:?} op=read off={} len={} got={} dur_ns={}",
+                now_mono_ns(),
+                thread::current().id(),
+                self.pos - n as u64,
+                buf.len(),
+                n,
+                dur
+            ),
+        );
+        Ok(n)
+    }
+}
+
+impl Seek for CountingReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let t0 = std::time::Instant::now();
+        let p = self.inner.seek(pos)?;
+        let dur = t0.elapsed().as_nanos() as u64;
+        self.pos = p;
+        io_trace_line(
+            format_args!(
+                "t={} tid={:?} op=seek off={} dur_ns={}",
+                now_mono_ns(),
+                thread::current().id(),
+                p,
+                dur
+            ),
+        );
+        Ok(p)
+    }
+}
+
+/// Monotonic nanoseconds since process start, for correlating trace lines.
+fn now_mono_ns() -> u128 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_nanos()
+}
+
 /// MKV file with a parsed cue table, ready for parallel block pulls.
 ///
 /// Metadata (EBML header, SeekHead, Tracks, Info, Cues) is parsed exactly
@@ -53,6 +183,8 @@ pub struct MkvPuller {
     path: PathBuf,
     file_size: u64,
     metadata_bytes_read: u64,
+    metadata_physical: u64,
+    metadata_read_calls: u64,
     tracks: Vec<TrackInfo>,
     compression: HashMap<u64, ContentCompAlgo>,
     timestamp_scale: u64,
@@ -64,7 +196,8 @@ impl MkvPuller {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
         let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut reader = SeekBufReader::with_capacity(METADATA_BUF_SIZE, file);
+        let (counting, meta_io) = CountingReader::new(file);
+        let mut reader = SeekBufReader::with_capacity(METADATA_BUF_SIZE, counting);
         reader.seek_to(0)?;
 
         header::parse_ebml_header(&mut reader)
@@ -122,10 +255,15 @@ impl MkvPuller {
             })
             .collect();
 
+        let metadata_bytes_read = reader.bytes_read();
+        let metadata_physical = meta_io.physical();
+        let metadata_read_calls = meta_io.reads();
         Ok(Self {
             path: path.to_path_buf(),
             file_size,
-            metadata_bytes_read: reader.bytes_read(),
+            metadata_bytes_read,
+            metadata_physical,
+            metadata_read_calls,
             tracks,
             compression,
             timestamp_scale: info.timestamp_scale,
@@ -195,6 +333,8 @@ impl MkvPuller {
         let compression = self.compression.clone();
         let scale = self.timestamp_scale;
         let meta_read = self.metadata_bytes_read;
+        let meta_physical = self.metadata_physical;
+        let meta_calls = self.metadata_read_calls;
         let file_size = self.file_size;
         let workers = workers.max(1);
 
@@ -202,6 +342,9 @@ impl MkvPuller {
             .name(format!("rustitles-read-t{track_id}"))
             .spawn(move || {
                 let mut assembler = DisplaySetAssembler::new();
+                let mut cum_physical = meta_physical;
+                let mut cum_calls = meta_calls;
+                let mut cum_wall = 0f64;
                 for chunk in cues.chunks(BATCH_SIZE) {
                     let batch: Vec<PgsCuePoint> = chunk.to_vec();
                     match run_batch(
@@ -213,12 +356,18 @@ impl MkvPuller {
                         &batch,
                         &mut assembler,
                     ) {
-                        Ok((sets, bytes, errors)) => {
+                        Ok(r) => {
+                            cum_physical += r.physical;
+                            cum_calls += r.read_calls;
+                            cum_wall += r.wall;
                             if tx
                                 .send(BatchMsg::Batch {
-                                    sets,
-                                    bytes_read: meta_read + bytes,
-                                    errors,
+                                    sets: r.sets,
+                                    bytes_read: meta_read + r.bytes,
+                                    physical_bytes: cum_physical,
+                                    read_calls: cum_calls,
+                                    read_wall_secs: cum_wall,
+                                    errors: r.errors,
                                 })
                                 .is_err()
                             {
@@ -240,6 +389,20 @@ impl MkvPuller {
     }
 }
 
+/// Result of reading one batch of cues.
+struct BatchRead {
+    sets: Vec<DisplaySet>,
+    /// Logically consumed bytes.
+    bytes: u64,
+    /// Bytes actually pulled from the file (buffer overfetch included).
+    physical: u64,
+    /// Number of read syscalls issued by the workers.
+    read_calls: u64,
+    /// Wall time spent reading this batch.
+    wall: f64,
+    errors: Vec<String>,
+}
+
 /// Read one batch of cues with a pool of workers, merge the blocks in
 /// presentation order, and assemble display sets.
 fn run_batch(
@@ -250,7 +413,7 @@ fn run_batch(
     workers: usize,
     cues: &[PgsCuePoint],
     assembler: &mut DisplaySetAssembler,
-) -> Result<(Vec<DisplaySet>, u64, Vec<String>)> {
+) -> Result<BatchRead> {
     let mut sorted: Vec<&PgsCuePoint> = cues.iter().collect();
     sorted.sort_by_key(|c| (c.cluster_position, c.relative_position.unwrap_or(0)));
 
@@ -289,6 +452,7 @@ fn run_batch(
 
     let (wtx, wrx) = mpsc::channel();
     let worker_count = bins.len();
+    let batch_t0 = Instant::now();
     let mut handles = Vec::new();
     for bin in bins {
         let owned: Vec<PgsCuePoint> = bin.iter().map(|c| (*c).clone()).collect();
@@ -299,8 +463,9 @@ fn run_batch(
             thread::Builder::new()
                 .name("rustitles-worker".into())
                 .spawn(move || {
-                    let (blocks, bytes, errors) = run_worker(&worker_path, track_num, scale, owned);
-                    let _ = tx.send((blocks, bytes, errors));
+                    let (blocks, bytes, physical, calls, errors) =
+                        run_worker(&worker_path, track_num, scale, owned);
+                    let _ = tx.send((blocks, bytes, physical, calls, errors));
                 })
                 .expect("worker thread spawn"),
         );
@@ -311,12 +476,16 @@ fn run_batch(
     // without sending, which surfaces as a closed channel below.
     let mut blocks: Vec<PgsBlock> = Vec::new();
     let mut bytes = 0u64;
+    let mut physical = 0u64;
+    let mut read_calls = 0u64;
     let mut errors: Vec<String> = Vec::new();
     for _ in 0..worker_count {
         match wrx.recv() {
-            Ok((b, by, e)) => {
+            Ok((b, by, phys, calls, e)) => {
                 blocks.extend(b);
                 bytes += by;
+                physical += phys;
+                read_calls += calls;
                 errors.extend(e);
             }
             Err(_) => errors.push("read worker panicked".into()),
@@ -326,6 +495,7 @@ fn run_batch(
     for h in handles {
         let _ = h.join();
     }
+    let batch_wall = batch_t0.elapsed().as_secs_f64();
 
     blocks.sort_by_key(|b| (b.timestamp, b.track_number));
     // A cue with a relative position and a cluster-scan cue in the same
@@ -350,7 +520,14 @@ fn run_batch(
         feed_segments(&decoded, pts, assembler, &mut sets);
     }
 
-    Ok((sets, bytes, errors))
+    Ok(BatchRead {
+        sets,
+        bytes,
+        physical,
+        read_calls,
+        wall: batch_wall,
+        errors,
+    })
 }
 
 /// One worker: its own file handle, reading its cluster groups in file order.
@@ -359,7 +536,7 @@ fn run_worker(
     track_num: u64,
     timestamp_scale: u64,
     cues: Vec<PgsCuePoint>,
-) -> (Vec<PgsBlock>, u64, Vec<String>) {
+) -> (Vec<PgsBlock>, u64, u64, u64, Vec<String>) {
     let mut blocks: Vec<PgsBlock> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let file = match File::open(path) {
@@ -368,11 +545,14 @@ fn run_worker(
             return (
                 Vec::new(),
                 0,
+                0,
+                0,
                 vec![format!("open {}: {e}", path.display())],
             );
         }
     };
-    let mut reader = SeekBufReader::with_capacity(WORKER_BUF_SIZE, file);
+    let (counting, io) = CountingReader::new(file);
+    let mut reader = SeekBufReader::with_capacity(WORKER_BUF_SIZE, counting);
     let mut cluster_data: HashMap<u64, u64> = HashMap::new();
     let mut visited: HashSet<u64> = HashSet::new();
     let track_nums = [track_num];
@@ -389,7 +569,7 @@ fn run_worker(
             }
         }
     }
-    (blocks, reader.bytes_read(), errors)
+    (blocks, reader.bytes_read(), io.physical(), io.reads(), errors)
 }
 
 /// Extract the PGS block(s) for one cue point: direct seek when the cue
