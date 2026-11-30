@@ -27,9 +27,17 @@ use libpgs::pgs::{DisplaySet, DisplaySetAssembler, PgsSegment};
 
 use crate::extract::{BatchMsg, ChannelStream, TrackInfo};
 
-/// Buffer per worker. Larger than libpgs' 64 KiB default so that a seek
-/// lands in a window that also covers the neighboring block reads.
-const WORKER_BUF_SIZE: usize = 1024 * 1024;
+/// Buffer per worker.
+///
+/// Kept small (libpgs' 64 KiB default) on purpose: the first read after each
+/// seek refills the whole buffer from the file, so a 1 MiB buffer pulled 1 MiB
+/// over the network for every ~few-KB subtitle block (a 100×+ physical I/O
+/// amplification on NFS, where a READ RPC transfers exactly the requested
+/// range). 64 KiB covers a typical compressed PGS block in one read while
+/// cutting the per-block transfer ~16×. Subtitle blocks are scattered across
+/// the file (one per cluster), so a large buffer's only benefit — coalescing
+/// neighboring blocks — rarely fires here.
+const WORKER_BUF_SIZE: usize = 64 * 1024;
 const METADATA_BUF_SIZE: usize = 1024 * 1024;
 
 /// Cues per batch. A batch is the unit of work handed to the read pool and
