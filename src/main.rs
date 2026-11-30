@@ -210,8 +210,7 @@ fn main() -> Result<()> {
             eprintln!(
                 "Track {tid} ({}): {} display sets expected",
                 suffix_for(*tid),
-                estimated
-                    .map_or("count unknown".to_string(), |n| n.to_string())
+                estimated.map_or("count unknown".to_string(), |n| n.to_string())
             );
         }
 

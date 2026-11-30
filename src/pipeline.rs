@@ -187,8 +187,14 @@ pub fn process_sets(
             // (x, y), the crop window starts at (crop_x, crop_y) inside it,
             // and the ink bounding box starts at (ink_x, ink_y) inside the
             // crop. OCR text belongs at the ink's position.
-            let ix = obj.x.saturating_add(obj.crop_x).saturating_add(prepared.ink_x);
-            let iy = obj.y.saturating_add(obj.crop_y).saturating_add(prepared.ink_y);
+            let ix = obj
+                .x
+                .saturating_add(obj.crop_x)
+                .saturating_add(prepared.ink_x);
+            let iy = obj
+                .y
+                .saturating_add(obj.crop_y)
+                .saturating_add(prepared.ink_y);
             if let Some(dir) = &opts.debug_dir {
                 if debug_saved < DEBUG_FRAME_CAP {
                     let _ = std::fs::create_dir_all(dir);
@@ -209,7 +215,8 @@ pub fn process_sets(
                     debug_saved += 1;
                 }
             }
-            if let Some((text, confidence)) = cache.get(&prepared.data, prepared.width, prepared.height)
+            if let Some((text, confidence)) =
+                cache.get(&prepared.data, prepared.width, prepared.height)
             {
                 frames[frame_idx].objects.push(ObjectText {
                     text,

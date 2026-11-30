@@ -48,7 +48,8 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(config: EngineConfig) -> Result<Self> {
-        let prototype = tesseract::TesseractBackend::new(&config.language, config.tessdata.as_deref())?;
+        let prototype =
+            tesseract::TesseractBackend::new(&config.language, config.tessdata.as_deref())?;
         let n_workers = config.workers.clamp(1, 64);
         let (pool_tx, pool_rx) = channel();
         let shared_rx = Arc::new(Mutex::new(pool_rx));

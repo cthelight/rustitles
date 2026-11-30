@@ -148,7 +148,10 @@ fn pipeline_to_srt() {
     let rendered = renderer.render(&set, false).unwrap();
     let obj = &rendered.objects[0];
     let prepared = preprocess_for_ocr(&obj.ink, obj.width, obj.height).unwrap();
-    assert_eq!(prepared.data.len(), (prepared.width * prepared.height) as usize);
+    assert_eq!(
+        prepared.data.len(),
+        (prepared.width * prepared.height) as usize
+    );
 
     let frames = vec![Frame {
         start_ms: set.pts_ms,

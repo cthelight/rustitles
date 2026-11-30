@@ -4,8 +4,8 @@
 
 use ab_glyph::{point, Font, FontRef};
 use libpgs::pgs::{
-    CompositionObject, CompositionState, DisplaySet, DisplaySetBuilder, ObjectBitmap, PcsData,
-    PdsData, PaletteEntry,
+    CompositionObject, CompositionState, DisplaySet, DisplaySetBuilder, ObjectBitmap, PaletteEntry,
+    PcsData, PdsData,
 };
 use rustitles::ocr::{Engine, EngineConfig};
 use rustitles::pipeline::{process_sets, OcrCache, PipelineOptions};

@@ -190,10 +190,7 @@ fn build_lut(palette: &PdsData) -> [u32; 256] {
         let r = (y + 1.402 * cr).clamp(0.0, 255.0) as u8;
         let g = (y - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0) as u8;
         let b = (y + 1.772 * cb).clamp(0.0, 255.0) as u8;
-        lut[e.id as usize] = e.alpha as u32
-            | (r as u32) << 8
-            | (g as u32) << 16
-            | (b as u32) << 24;
+        lut[e.id as usize] = e.alpha as u32 | (r as u32) << 8 | (g as u32) << 16 | (b as u32) << 24;
     }
     lut
 }
@@ -330,7 +327,10 @@ mod tests {
         let mut ink = vec![0u8; 100 * 60];
         ink.fill(255);
         let p = preprocess_for_ocr(&ink, 100, 60).unwrap();
-        assert_eq!((p.ink_x, p.ink_y, p.ink_width, p.ink_height), (0, 0, 100, 60));
+        assert_eq!(
+            (p.ink_x, p.ink_y, p.ink_width, p.ink_height),
+            (0, 0, 100, 60)
+        );
         assert_eq!(p.width, 100 + 32);
         assert_eq!(p.height, 60 + 32);
         assert_eq!(p.data.len(), (p.width * p.height) as usize);

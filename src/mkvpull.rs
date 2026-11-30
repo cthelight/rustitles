@@ -11,8 +11,8 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Instant;
 use std::thread;
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use flate2::read::ZlibDecoder;
@@ -70,21 +70,19 @@ impl IoCounters {
 /// This bypasses strace (which drops syscalls and adds stop overhead under
 /// multi-threaded load) to give accurate per-worker read timing.
 fn io_trace_line(line: std::fmt::Arguments) {
+    use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
-    use std::io::Write;
     static ENABLED: AtomicBool = AtomicBool::new(false);
     static TRACER: OnceLock<std::sync::Mutex<Option<File>>> = OnceLock::new();
     let guard = TRACER.get_or_init(|| {
-        let f = std::env::var("RUSTITLES_IO_TRACE")
-            .ok()
-            .and_then(|p| {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p)
-                    .ok()
-            });
+        let f = std::env::var("RUSTITLES_IO_TRACE").ok().and_then(|p| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .ok()
+        });
         if f.is_some() {
             ENABLED.store(true, Ordering::Relaxed);
         }
@@ -134,17 +132,15 @@ impl Read for CountingReader {
             .reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.pos += n as u64;
-        io_trace_line(
-            format_args!(
-                "t={} tid={:?} op=read off={} len={} got={} dur_ns={}",
-                now_mono_ns(),
-                thread::current().id(),
-                self.pos - n as u64,
-                buf.len(),
-                n,
-                dur
-            ),
-        );
+        io_trace_line(format_args!(
+            "t={} tid={:?} op=read off={} len={} got={} dur_ns={}",
+            now_mono_ns(),
+            thread::current().id(),
+            self.pos - n as u64,
+            buf.len(),
+            n,
+            dur
+        ));
         Ok(n)
     }
 }
@@ -155,15 +151,13 @@ impl Seek for CountingReader {
         let p = self.inner.seek(pos)?;
         let dur = t0.elapsed().as_nanos() as u64;
         self.pos = p;
-        io_trace_line(
-            format_args!(
-                "t={} tid={:?} op=seek off={} dur_ns={}",
-                now_mono_ns(),
-                thread::current().id(),
-                p,
-                dur
-            ),
-        );
+        io_trace_line(format_args!(
+            "t={} tid={:?} op=seek off={} dur_ns={}",
+            now_mono_ns(),
+            thread::current().id(),
+            p,
+            dur
+        ));
         Ok(p)
     }
 }
@@ -194,7 +188,8 @@ pub struct MkvPuller {
 impl MkvPuller {
     /// Open the file and parse all metadata + the cue table in one pass.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let file =
+            File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
         let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
         let (counting, meta_io) = CountingReader::new(file);
         let mut reader = SeekBufReader::with_capacity(METADATA_BUF_SIZE, counting);
@@ -249,9 +244,7 @@ impl MkvPuller {
                 name: t.name.clone(),
                 flag_default: t.flag_default.unwrap_or(false),
                 flag_forced: t.flag_forced.unwrap_or(false),
-                display_set_count: cue_counts
-                    .get(&t.track_number)
-                    .map(|n| *n as u64),
+                display_set_count: cue_counts.get(&t.track_number).map(|n| *n as u64),
             })
             .collect();
 
@@ -293,7 +286,11 @@ impl MkvPuller {
             .count()
     }
 
-    fn range_ticks(&self, start_ms: Option<f64>, end_ms: Option<f64>) -> (Option<u64>, Option<u64>) {
+    fn range_ticks(
+        &self,
+        start_ms: Option<f64>,
+        end_ms: Option<f64>,
+    ) -> (Option<u64>, Option<u64>) {
         (
             start_ms.map(|ms| (ms * 1e6 / self.timestamp_scale as f64) as u64),
             end_ms.map(|ms| (ms * 1e6 / self.timestamp_scale as f64) as u64),
@@ -384,7 +381,9 @@ impl MkvPuller {
 
         match spawned {
             Ok(_) => ChannelStream::new(rx, file_size, total_upper),
-            Err(e) => ChannelStream::fatal(file_size, format!("failed to spawn reader thread: {e}")),
+            Err(e) => {
+                ChannelStream::fatal(file_size, format!("failed to spawn reader thread: {e}"))
+            }
         }
     }
 }
@@ -442,7 +441,8 @@ fn run_batch(
                 .get(i + 1)
                 .map(|n| n[0].cluster_position)
                 .unwrap_or_else(|| group[0].cluster_position + 4 * 1024 * 1024);
-            next.saturating_sub(group[0].cluster_position).max(256 * 1024)
+            next.saturating_sub(group[0].cluster_position)
+                .max(256 * 1024)
         };
         let w = (0..workers).min_by_key(|&k| load[k]).unwrap();
         load[w] += cost;
@@ -558,7 +558,13 @@ fn run_worker(
     let track_nums = [track_num];
 
     for cp in &cues {
-        match cue_blocks(&mut reader, cp, &track_nums, &mut cluster_data, &mut visited) {
+        match cue_blocks(
+            &mut reader,
+            cp,
+            &track_nums,
+            &mut cluster_data,
+            &mut visited,
+        ) {
             Ok(bs) => blocks.extend(bs),
             Err(e) => {
                 errors.push(format!(
@@ -569,7 +575,13 @@ fn run_worker(
             }
         }
     }
-    (blocks, reader.bytes_read(), io.physical(), io.reads(), errors)
+    (
+        blocks,
+        reader.bytes_read(),
+        io.physical(),
+        io.reads(),
+        errors,
+    )
 }
 
 /// Extract the PGS block(s) for one cue point: direct seek when the cue
@@ -586,9 +598,7 @@ fn cue_blocks<R: Read + Seek>(
         let data_start = match cluster_data.get(&cp.cluster_position) {
             Some(&ds) => ds,
             None => {
-                reader
-                    .seek_to(cp.cluster_position)
-                    .map_err(PgsError::Io)?;
+                reader.seek_to(cp.cluster_position).map_err(PgsError::Io)?;
                 let id = read_element_id(reader)?;
                 if id.value != ids::CLUSTER {
                     return Ok(Vec::new());
@@ -607,9 +617,7 @@ fn cue_blocks<R: Read + Seek>(
         if !visited.insert(cp.cluster_position) {
             return Ok(Vec::new());
         }
-        reader
-            .seek_to(cp.cluster_position)
-            .map_err(PgsError::Io)?;
+        reader.seek_to(cp.cluster_position).map_err(PgsError::Io)?;
         let id = read_element_id(reader)?;
         if id.value != ids::CLUSTER {
             return Ok(Vec::new());
@@ -620,10 +628,7 @@ fn cue_blocks<R: Read + Seek>(
             return Ok(Vec::new());
         }
         Ok(cluster::scan_cluster_for_pgs(
-            reader,
-            data_start,
-            size.value,
-            track_nums,
+            reader, data_start, size.value, track_nums,
         )?)
     }
 }

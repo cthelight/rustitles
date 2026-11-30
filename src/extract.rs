@@ -192,7 +192,10 @@ impl Iterator for ChannelStream {
         if self.total_upper == 0 {
             (0, None)
         } else {
-            (self.total_upper.saturating_sub(self.served), Some(self.total_upper))
+            (
+                self.total_upper.saturating_sub(self.served),
+                Some(self.total_upper),
+            )
         }
     }
 }
@@ -214,7 +217,8 @@ impl Source {
     /// fails (or the file is not Matroska) extraction falls back to libpgs'
     /// sequential extractor.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let mut file =
+            File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
         let mut magic = [0u8; 4];
         let is_ebml = file.read_exact(&mut magic).is_ok() && magic == [0x1A, 0x45, 0xDF, 0xA3];
 
@@ -304,10 +308,7 @@ fn legacy_stream(
     let ex = match Extractor::open(&path) {
         Ok(ex) => ex,
         Err(e) => {
-            return ChannelStream::fatal(
-                0,
-                format!("failed to open {}: {e}", path.display()),
-            )
+            return ChannelStream::fatal(0, format!("failed to open {}: {e}", path.display()))
         }
     };
     let file_size = ex.stats().file_size;
@@ -339,10 +340,7 @@ fn legacy_stream(
 
     match spawned {
         Ok(_) => ChannelStream::new(rx, file_size, 0),
-        Err(e) => ChannelStream::fatal(
-            file_size,
-            format!("failed to spawn reader thread: {e}"),
-        ),
+        Err(e) => ChannelStream::fatal(file_size, format!("failed to spawn reader thread: {e}")),
     }
 }
 
