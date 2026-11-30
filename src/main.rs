@@ -133,9 +133,12 @@ fn main() -> Result<()> {
             .map(|n| n.get().min(8))
             .unwrap_or(4)
     });
+    // NFS random reads are latency-bound (each block read costs a round trip),
+    // so the read pool benefits from more parallel file handles than the CPU
+    // count would suggest. 16 is modest enough not to overwhelm a typical NAS.
     let read_workers = cli.read_workers.unwrap_or_else(|| {
         std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
+            .map(|n| n.get().min(16))
             .unwrap_or(4)
     });
     // One engine per resolved language (tracks may differ).
