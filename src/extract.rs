@@ -244,17 +244,13 @@ impl Source {
         start_ms: Option<f64>,
         end_ms: Option<f64>,
     ) -> Option<usize> {
-        match &self.mkv {
-            Some(p) => {
-                let n = p.cue_count(track_id, start_ms, end_ms);
-                if n > 0 {
-                    Some(n)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        }
+        // The MKV cue count is authoritative: a 0 means there are truly no cues
+        // in range, so the caller can skip the track instead of falling back to
+        // a full sequential scan of the file. `None` only for sequential sources,
+        // where the count is unknown.
+        self.mkv
+            .as_ref()
+            .map(|p| p.cue_count(track_id, start_ms, end_ms))
     }
 
     /// Stream `track_id`'s display sets in presentation order, read by a
