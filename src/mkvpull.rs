@@ -1,7 +1,7 @@
 //! NFS-optimized MKV extraction.
 //!
 //! The cue table (Cues element) is parsed once at open time and kept in
-//! memory. Extraction then reads only the small PGS blocks referenced by
+//! memory. Extraction then reads only the small subtitle blocks referenced by
 //! the cues — never the whole file — and fans the reads of each time batch
 //! out across several file handles so that NFS random-read latency overlaps
 //! with the OCR of the previous batch.
@@ -22,11 +22,252 @@ use libpgs::io::SeekBufReader;
 use libpgs::mkv::cluster::{self, PgsBlock};
 use libpgs::mkv::cues::{self, PgsCuePoint};
 use libpgs::mkv::header;
-use libpgs::mkv::tracks::{self, ContentCompAlgo};
+use libpgs::mkv::tracks::{ContentCompAlgo, TRACK_TYPE_SUBTITLE};
 use libpgs::pgs::segment::PGS_MAGIC;
-use libpgs::pgs::{DisplaySet, DisplaySetAssembler, PgsSegment};
+use libpgs::pgs::{DisplaySetAssembler, PgsSegment};
 
-use crate::extract::{BatchMsg, ChannelStream, TrackInfo};
+use crate::dvdsub::{codec_private_video_size, DvdSubDecoder};
+use crate::extract::{BatchMsg, ChannelStream, SubtitleFormat, SubtitleFrame, TrackInfo};
+
+/// CodecID for VobSub (DVD-Video subpicture) tracks in MKV. This is the ID
+/// MakeMKV writes when ripping DVD subtitle tracks; the Matroska codec
+/// registry also knows `S_DVBSUB` for DVB teletext-style subtitles, which
+/// is a different (unsupported) format.
+const VOBSUB_CODEC_ID: &str = "S_VOBSUB";
+
+/// CodecID for Blu-ray PGS tracks (same value libpgs uses).
+const PGS_CODEC_ID: &str = "S_HDMV/PGS";
+
+/// EBML element ID of TrackEntry/CodecPrivate (not exposed by libpgs).
+/// For VobSub tracks MakeMKV copies the .idx header (`size: WxH`,
+/// `palette: ...`) in here.
+const CODEC_PRIVATE: u64 = 0x63A0;
+
+/// A subtitle track from the Tracks element (PGS or VobSub).
+struct MkvSubtitleTrack {
+    track_number: u64,
+    format: SubtitleFormat,
+    language: Option<String>,
+    name: Option<String>,
+    flag_default: Option<bool>,
+    flag_forced: Option<bool>,
+    compression: Option<ContentCompAlgo>,
+    /// Canvas size from CodecPrivate (VobSub only).
+    video_size: Option<(u16, u16)>,
+}
+
+/// Parse the Tracks element and return all PGS and VobSub subtitle tracks.
+///
+/// libpgs' own parser is PGS-only, so this walks the same elements but
+/// also accepts `S_VOBSUB` and captures its CodecPrivate.
+fn parse_subtitle_tracks<R: Read + Seek>(
+    reader: &mut SeekBufReader<R>,
+    tracks_position: u64,
+) -> Result<Vec<MkvSubtitleTrack>, PgsError> {
+    reader.seek_to(tracks_position)?;
+
+    let id = read_element_id(reader)?;
+    if id.value != ids::TRACKS {
+        return Err(PgsError::InvalidMkv("expected Tracks element".into()));
+    }
+    let size = read_element_size(reader)?;
+    let end = reader.position() + size.value;
+
+    let mut tracks = Vec::new();
+    while reader.position() < end {
+        let child_id = read_element_id(reader)?;
+        let child_size = read_element_size(reader)?;
+        if child_id.value == ids::TRACK_ENTRY {
+            if let Some(track) =
+                parse_subtitle_track_entry(reader, reader.position(), child_size.value)?
+            {
+                tracks.push(track);
+            }
+        } else {
+            reader.skip(child_size.value)?;
+        }
+    }
+    Ok(tracks)
+}
+
+fn parse_subtitle_track_entry<R: Read + Seek>(
+    reader: &mut SeekBufReader<R>,
+    data_start: u64,
+    data_size: u64,
+) -> Result<Option<MkvSubtitleTrack>, PgsError> {
+    let end = data_start + data_size;
+
+    let mut track_number: Option<u64> = None;
+    let mut track_type: Option<u64> = None;
+    let mut codec_id: Option<String> = None;
+    let mut language: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut flag_default: Option<bool> = None;
+    let mut flag_forced: Option<bool> = None;
+    let mut compression: Option<ContentCompAlgo> = None;
+    let mut codec_private: Option<Vec<u8>> = None;
+
+    while reader.position() < end {
+        let child_id = read_element_id(reader)?;
+        let child_size = read_element_size(reader)?;
+        match child_id.value {
+            ids::TRACK_NUMBER => {
+                track_number = Some(reader.read_uint_be(child_size.value as usize)?);
+            }
+            ids::TRACK_TYPE => {
+                track_type = Some(reader.read_uint_be(child_size.value as usize)?);
+            }
+            ids::CODEC_ID => {
+                codec_id = Some(reader.read_string(child_size.value as usize)?);
+            }
+            ids::TRACK_NAME => {
+                name = Some(reader.read_string(child_size.value as usize)?);
+            }
+            ids::FLAG_DEFAULT => {
+                flag_default = Some(reader.read_uint_be(child_size.value as usize)? == 1);
+            }
+            ids::FLAG_FORCED => {
+                flag_forced = Some(reader.read_uint_be(child_size.value as usize)? == 1);
+            }
+            ids::LANGUAGE | ids::LANGUAGE_BCP47 => {
+                // BCP-47 (0x22B59D) wins over the legacy Language field,
+                // matching libpgs' behavior.
+                language = Some(reader.read_string(child_size.value as usize)?);
+            }
+            ids::CONTENT_ENCODINGS => {
+                compression = parse_content_encodings(reader, reader.position(), child_size.value)?;
+            }
+            CODEC_PRIVATE => {
+                codec_private = Some(reader.read_bytes(child_size.value as usize)?);
+            }
+            _ => {
+                reader.skip(child_size.value)?;
+            }
+        }
+    }
+
+    let format = if track_type != Some(TRACK_TYPE_SUBTITLE) {
+        None
+    } else {
+        match codec_id.as_deref() {
+            Some(PGS_CODEC_ID) => Some(SubtitleFormat::Pgs),
+            Some(VOBSUB_CODEC_ID) => Some(SubtitleFormat::VobSub),
+            _ => None,
+        }
+    };
+    let Some(format) = format else {
+        return Ok(None);
+    };
+    let track_number = track_number
+        .ok_or_else(|| PgsError::InvalidMkv("subtitle track missing TrackNumber".into()))?;
+
+    // Minimal BCP-47 handling: keep the primary subtag, lowercased
+    // ("en-US" -> "en"). libpgs' full normalizer is crate-private; the CLI
+    // maps both 2- and 3-letter codes to Tesseract languages anyway.
+    let language = language
+        .filter(|l| l != "und")
+        .map(|l| {
+            l.to_ascii_lowercase()
+                .split('-')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .filter(|l| !l.is_empty());
+
+    let video_size = match format {
+        SubtitleFormat::VobSub => codec_private
+            .as_deref()
+            .map(codec_private_video_size)
+            .filter(|&(w, h)| w > 0 && h > 0),
+        SubtitleFormat::Pgs => None,
+    };
+
+    Ok(Some(MkvSubtitleTrack {
+        track_number,
+        format,
+        language,
+        name,
+        flag_default,
+        flag_forced,
+        compression,
+        video_size,
+    }))
+}
+
+/// Parse ContentEncodings → ContentEncoding → ContentCompression (same
+/// layout as libpgs, which does not export this helper).
+fn parse_content_encodings<R: Read + Seek>(
+    reader: &mut SeekBufReader<R>,
+    data_start: u64,
+    data_size: u64,
+) -> Result<Option<ContentCompAlgo>, PgsError> {
+    let end = data_start + data_size;
+    while reader.position() < end {
+        let child_id = read_element_id(reader)?;
+        let child_size = read_element_size(reader)?;
+        if child_id.value == ids::CONTENT_ENCODING {
+            if let Some(algo) = parse_content_encoding(reader, reader.position(), child_size.value)?
+            {
+                return Ok(Some(algo));
+            }
+        } else {
+            reader.skip(child_size.value)?;
+        }
+    }
+    Ok(None)
+}
+
+fn parse_content_encoding<R: Read + Seek>(
+    reader: &mut SeekBufReader<R>,
+    data_start: u64,
+    data_size: u64,
+) -> Result<Option<ContentCompAlgo>, PgsError> {
+    let end = data_start + data_size;
+    while reader.position() < end {
+        let child_id = read_element_id(reader)?;
+        let child_size = read_element_size(reader)?;
+        if child_id.value == ids::CONTENT_COMPRESSION {
+            return parse_content_compression(reader, reader.position(), child_size.value);
+        } else {
+            reader.skip(child_size.value)?;
+        }
+    }
+    Ok(None)
+}
+
+fn parse_content_compression<R: Read + Seek>(
+    reader: &mut SeekBufReader<R>,
+    data_start: u64,
+    data_size: u64,
+) -> Result<Option<ContentCompAlgo>, PgsError> {
+    let end = data_start + data_size;
+
+    let mut algo: u64 = 0; // Default: zlib
+    let mut settings: Vec<u8> = Vec::new();
+
+    while reader.position() < end {
+        let child_id = read_element_id(reader)?;
+        let child_size = read_element_size(reader)?;
+        match child_id.value {
+            ids::CONTENT_COMP_ALGO => {
+                algo = reader.read_uint_be(child_size.value as usize)?;
+            }
+            ids::CONTENT_COMP_SETTINGS => {
+                settings = reader.read_bytes(child_size.value as usize)?;
+            }
+            _ => {
+                reader.skip(child_size.value)?;
+            }
+        }
+    }
+
+    match algo {
+        0 => Ok(Some(ContentCompAlgo::Zlib)),
+        3 => Ok(Some(ContentCompAlgo::HeaderStripping(settings))),
+        _ => Ok(None), // Unsupported algo (bzlib, lzo) — treat as uncompressed.
+    }
+}
 
 /// Buffer per worker.
 ///
@@ -181,6 +422,8 @@ pub struct MkvPuller {
     metadata_read_calls: u64,
     tracks: Vec<TrackInfo>,
     compression: HashMap<u64, ContentCompAlgo>,
+    /// VobSub tracks: canvas size from CodecPrivate (default 720x480).
+    dvd_sizes: HashMap<u64, (u16, u16)>,
     timestamp_scale: u64,
     cues: Vec<PgsCuePoint>,
 }
@@ -201,16 +444,23 @@ impl MkvPuller {
         let tracks_pos = layout
             .tracks_position
             .ok_or_else(|| anyhow::anyhow!("Tracks element not found in {}", path.display()))?;
-        let pgs_tracks = tracks::parse_tracks(&mut reader, tracks_pos)?;
-        if pgs_tracks.is_empty() {
-            bail!("no PGS subtitle tracks found in {}", path.display());
+        let sub_tracks = parse_subtitle_tracks(&mut reader, tracks_pos)?;
+        if sub_tracks.is_empty() {
+            bail!(
+                "no PGS or VobSub subtitle tracks found in {}",
+                path.display()
+            );
         }
-        let pgs_track_numbers: Vec<u64> = pgs_tracks.iter().map(|t| t.track_number).collect();
+        let sub_track_numbers: Vec<u64> = sub_tracks.iter().map(|t| t.track_number).collect();
 
         let mut compression = HashMap::new();
-        for t in &pgs_tracks {
+        let mut dvd_sizes = HashMap::new();
+        for t in &sub_tracks {
             if let Some(comp) = &t.compression {
                 compression.insert(t.track_number, comp.clone());
+            }
+            if let Some(size) = t.video_size {
+                dvd_sizes.insert(t.track_number, size);
             }
         }
 
@@ -227,7 +477,7 @@ impl MkvPuller {
                 &mut reader,
                 pos,
                 layout.segment_data_start,
-                &pgs_track_numbers,
+                &sub_track_numbers,
             )?,
             None => Vec::new(),
         };
@@ -236,10 +486,11 @@ impl MkvPuller {
         for c in &cues {
             *cue_counts.entry(c.track_number).or_default() += 1;
         }
-        let tracks: Vec<TrackInfo> = pgs_tracks
+        let tracks: Vec<TrackInfo> = sub_tracks
             .iter()
             .map(|t| TrackInfo {
                 track_id: t.track_number as u32,
+                format: t.format,
                 language: t.language.clone(),
                 name: t.name.clone(),
                 flag_default: t.flag_default.unwrap_or(false),
@@ -259,6 +510,7 @@ impl MkvPuller {
             metadata_read_calls,
             tracks,
             compression,
+            dvd_sizes,
             timestamp_scale: info.timestamp_scale,
             cues,
         })
@@ -297,11 +549,11 @@ impl MkvPuller {
         )
     }
 
-    /// Stream the display sets of one track in presentation order.
+    /// Stream the subtitle frames of one track in presentation order.
     ///
     /// A producer thread batches the track's cues in groups of
     /// [`BATCH_SIZE`] and reads each batch with up to `workers` parallel
-    /// file handles; the resulting sets are sent over a channel one batch
+    /// file handles; the resulting frames are sent over a channel one batch
     /// ahead of consumption, so NFS reads of batch k+1 overlap with the
     /// OCR of batch k.
     pub fn pull(
@@ -312,6 +564,17 @@ impl MkvPuller {
         workers: usize,
     ) -> ChannelStream {
         let track_num = u64::from(track_id);
+        let format = self
+            .tracks
+            .iter()
+            .find(|t| t.track_id == track_id)
+            .map(|t| t.format)
+            .unwrap_or(SubtitleFormat::Pgs);
+        let dvd_video = self
+            .dvd_sizes
+            .get(&track_num)
+            .copied()
+            .unwrap_or((720, 480));
         let (start_tick, end_tick) = self.range_ticks(start_ms, end_ms);
         let cues: Vec<PgsCuePoint> = self
             .cues
@@ -338,28 +601,31 @@ impl MkvPuller {
         let spawned = thread::Builder::new()
             .name(format!("rustitles-read-t{track_id}"))
             .spawn(move || {
+                let cfg = BatchConfig {
+                    path: &path,
+                    track_num,
+                    format,
+                    compression: &compression,
+                    timestamp_scale: scale,
+                    workers,
+                };
                 let mut assembler = DisplaySetAssembler::new();
+                // One SPU decoder per track stream: alpha tables persist
+                // across packets (FFmpeg semantics).
+                let mut dvd_decoder = DvdSubDecoder::new(dvd_video);
                 let mut cum_physical = meta_physical;
                 let mut cum_calls = meta_calls;
                 let mut cum_wall = 0f64;
                 for chunk in cues.chunks(BATCH_SIZE) {
                     let batch: Vec<PgsCuePoint> = chunk.to_vec();
-                    match run_batch(
-                        &path,
-                        track_num,
-                        &compression,
-                        scale,
-                        workers,
-                        &batch,
-                        &mut assembler,
-                    ) {
+                    match run_batch(&cfg, &batch, &mut assembler, &mut dvd_decoder) {
                         Ok(r) => {
                             cum_physical += r.physical;
                             cum_calls += r.read_calls;
                             cum_wall += r.wall;
                             if tx
                                 .send(BatchMsg::Batch {
-                                    sets: r.sets,
+                                    frames: r.frames,
                                     bytes_read: meta_read + r.bytes,
                                     physical_bytes: cum_physical,
                                     read_calls: cum_calls,
@@ -390,7 +656,7 @@ impl MkvPuller {
 
 /// Result of reading one batch of cues.
 struct BatchRead {
-    sets: Vec<DisplaySet>,
+    frames: Vec<SubtitleFrame>,
     /// Logically consumed bytes.
     bytes: u64,
     /// Bytes actually pulled from the file (buffer overfetch included).
@@ -402,17 +668,26 @@ struct BatchRead {
     errors: Vec<String>,
 }
 
-/// Read one batch of cues with a pool of workers, merge the blocks in
-/// presentation order, and assemble display sets.
-fn run_batch(
-    path: &Path,
+/// Per-track read configuration, shared by all batches of one stream.
+struct BatchConfig<'a> {
+    path: &'a Path,
     track_num: u64,
-    compression: &HashMap<u64, ContentCompAlgo>,
+    format: SubtitleFormat,
+    compression: &'a HashMap<u64, ContentCompAlgo>,
     timestamp_scale: u64,
     workers: usize,
+}
+
+/// Read one batch of cues with a pool of workers, merge the blocks in
+/// presentation order, and decode them (PGS display sets or DVD
+/// subpictures, per the track's format).
+fn run_batch(
+    cfg: &BatchConfig,
     cues: &[PgsCuePoint],
     assembler: &mut DisplaySetAssembler,
+    dvd_decoder: &mut DvdSubDecoder,
 ) -> Result<BatchRead> {
+    let workers = cfg.workers;
     let mut sorted: Vec<&PgsCuePoint> = cues.iter().collect();
     sorted.sort_by_key(|c| (c.cluster_position, c.relative_position.unwrap_or(0)));
 
@@ -457,8 +732,9 @@ fn run_batch(
     for bin in bins {
         let owned: Vec<PgsCuePoint> = bin.iter().map(|c| (*c).clone()).collect();
         let tx = wtx.clone();
-        let scale = timestamp_scale;
-        let worker_path = path.to_path_buf();
+        let scale = cfg.timestamp_scale;
+        let track_num = cfg.track_num;
+        let worker_path = cfg.path.to_path_buf();
         handles.push(
             thread::Builder::new()
                 .name("rustitles-worker".into())
@@ -501,27 +777,41 @@ fn run_batch(
     // A cue with a relative position and a cluster-scan cue in the same
     // batch can surface the same block twice — dedupe by (track, timestamp).
     let mut seen = HashSet::new();
-    let mut sets: Vec<DisplaySet> = Vec::new();
+    let mut frames: Vec<SubtitleFrame> = Vec::new();
     for b in blocks {
         if !seen.insert((b.track_number, b.timestamp)) {
             continue;
         }
-        let decoded = match decode_block_data(&b.data, compression.get(&b.track_number)) {
+        let decoded = match decode_block_data(&b.data, cfg.compression.get(&b.track_number)) {
             Some(d) => d,
             None => {
                 errors.push(format!(
                     "zlib decode failed for block at {:.0} ms",
-                    ts_to_ms(b.timestamp, timestamp_scale)
+                    ts_to_ms(b.timestamp, cfg.timestamp_scale)
                 ));
                 continue;
             }
         };
-        let pts = mkv_timestamp_to_pts(b.timestamp, timestamp_scale);
-        feed_segments(&decoded, pts, assembler, &mut sets);
+        match cfg.format {
+            SubtitleFormat::Pgs => {
+                let pts = mkv_timestamp_to_pts(b.timestamp, cfg.timestamp_scale);
+                feed_segments(&decoded, pts, assembler, &mut frames);
+            }
+            SubtitleFormat::VobSub => {
+                let pts_ms = ts_to_ms(b.timestamp, cfg.timestamp_scale);
+                // One SPU packet per block; packets without a renderable
+                // subpicture (pure timing/menu-off commands) are normal.
+                match dvd_decoder.decode(&decoded, pts_ms) {
+                    Ok(Some(spu)) => frames.push(SubtitleFrame::Dvd(spu)),
+                    Ok(None) => {}
+                    Err(e) => errors.push(format!("SPU decode failed at {pts_ms:.0} ms: {e}")),
+                }
+            }
+        }
     }
 
     Ok(BatchRead {
-        sets,
+        frames,
         bytes,
         physical,
         read_calls,
@@ -665,7 +955,8 @@ fn ts_to_ms(mkv_ts: i64, timestamp_scale: u64) -> f64 {
     mkv_timestamp_to_pts(mkv_ts, timestamp_scale) as f64 / 90.0
 }
 
-/// Parse decoded PGS data into segments and feed them to the assembler.
+/// Parse decoded PGS data into segments and feed them to the assembler;
+/// completed display sets are pushed as [`SubtitleFrame::Pgs`].
 ///
 /// Two payload formats exist: `.sup` style (13-byte "PG" headers, each
 /// segment carrying its own PTS) and raw `type(1)+length(2)+payload`
@@ -674,7 +965,7 @@ fn feed_segments(
     data: &[u8],
     pts: u64,
     assembler: &mut DisplaySetAssembler,
-    sets: &mut Vec<DisplaySet>,
+    frames: &mut Vec<SubtitleFrame>,
 ) {
     if data.len() >= 2 && data[0..2] == PGS_MAGIC {
         let mut offset = 0;
@@ -683,7 +974,7 @@ fn feed_segments(
                 Ok((seg, consumed)) => {
                     offset += consumed;
                     if let Some(ds) = assembler.push(seg) {
-                        sets.push(ds);
+                        frames.push(SubtitleFrame::Pgs(ds));
                     }
                 }
                 Err(_) => break,
@@ -692,7 +983,7 @@ fn feed_segments(
     } else {
         for seg in PgsSegment::parse_raw_segments(pts, 0, data) {
             if let Some(ds) = assembler.push(seg) {
-                sets.push(ds);
+                frames.push(SubtitleFrame::Pgs(ds));
             }
         }
     }

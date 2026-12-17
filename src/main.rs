@@ -16,13 +16,13 @@ use rustitles::pipeline::{process_sets, OcrCache, PipelineOptions, DEFAULT_BATCH
 #[command(
     name = "rustitles",
     version,
-    about = "Convert Blu-ray PGS bitmap subtitles in MKV/M2TS/SUP files to text-based SRT/ASS"
+    about = "Convert Blu-ray PGS and DVD VobSub bitmap subtitles in MKV/M2TS/SUP files to text-based SRT/ASS"
 )]
 struct Cli {
     /// Input file (MKV, M2TS/TS, or SUP)
     input: PathBuf,
 
-    /// List PGS subtitle tracks and exit
+    /// List subtitle tracks and exit
     #[arg(long)]
     list: bool,
 
@@ -188,6 +188,7 @@ fn main() -> Result<()> {
     let mut sum_cache_hits = 0usize;
     let mut sum_objects = 0usize;
     let mut sum_preproc = 0usize;
+    let mut sum_menus_skipped = 0usize;
     let mut bytes_read = 0u64;
     let mut physical_bytes = 0u64;
     let mut read_calls = 0u64;
@@ -358,6 +359,7 @@ fn main() -> Result<()> {
         sum_cache_hits += stats.cache_hits;
         sum_objects += stats.objects_total;
         sum_preproc += stats.preprocess_failures;
+        sum_menus_skipped += stats.menus_skipped;
         outputs.push(out_path);
     }
     let ocr_secs = t_ocr.elapsed().as_secs_f64();
@@ -400,6 +402,7 @@ fn main() -> Result<()> {
             "ocr_cache_hits": sum_cache_hits,
             "objects_rendered": sum_objects,
             "preprocess_failures": sum_preproc,
+            "menus_skipped": sum_menus_skipped,
             "ocr_secs": ocr_secs,
             "total_secs": total_secs,
             "file_size_bytes": source.file_size(),
@@ -482,7 +485,7 @@ fn suffixed_path(path: &Path, suffix: &str, fallback_ext: &str) -> PathBuf {
 }
 
 fn print_tracks(input: &std::path::Path, tracks: &[TrackInfo]) {
-    println!("PGS subtitle tracks in {}:", input.display());
+    println!("Subtitle tracks in {}:", input.display());
     if tracks.is_empty() {
         println!("  (none found)");
         return;
@@ -500,8 +503,9 @@ fn print_tracks(input: &std::path::Path, tracks: &[TrackInfo]) {
             .map(|(_, f)| f)
             .collect();
         println!(
-            "  track {:<4} {:<6} {:<16} {:<24} {}",
+            "  track {:<4} {:<7} {:<6} {:<16} {:<24} {}",
             t.track_id,
+            t.format.as_str(),
             lang,
             count,
             if name.is_empty() { "-" } else { name },

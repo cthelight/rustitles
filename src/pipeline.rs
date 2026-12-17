@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use libpgs::pgs::DisplaySet;
 
 use crate::events::{Frame, ObjectText};
+use crate::extract::SubtitleFrame;
 use crate::ocr::{Batch, Engine, OcrOutcome, OcrRequest};
 use crate::render::{preprocess_for_ocr, save_debug_png, Renderer};
 
@@ -41,6 +41,8 @@ pub struct PipelineStats {
     pub cache_hits: usize,
     /// Objects with no visible ink (dropped before OCR).
     pub preprocess_failures: usize,
+    /// DVD menu subpictures skipped (not subtitle text).
+    pub menus_skipped: usize,
 }
 
 pub struct Processed {
@@ -111,7 +113,7 @@ struct Pending {
     gh: u32,
 }
 
-/// Render + preprocess + OCR a stream of display sets.
+/// Render + preprocess + OCR a stream of subtitle frames.
 ///
 /// The main thread keeps rendering while workers OCR the previous batch:
 /// a batch is submitted as soon as it is full, and only collected once the
@@ -119,7 +121,7 @@ struct Pending {
 /// counted and skipped; a fatal error ends iteration on the next item.
 pub fn process_sets(
     engine: &Engine,
-    sets: &mut dyn Iterator<Item = Result<DisplaySet, String>>,
+    sets: &mut dyn Iterator<Item = Result<SubtitleFrame, String>>,
     cache: &mut OcrCache,
     opts: &PipelineOptions,
 ) -> Result<Processed> {
@@ -136,6 +138,7 @@ pub fn process_sets(
     let mut feed_wait = 0f64;
     let mut render_secs = 0f64;
     let mut ocr_wait = 0f64;
+    let mut video_size: Option<(u16, u16)> = None;
     let total = sets.size_hint().0.max(1);
 
     loop {
@@ -145,8 +148,8 @@ pub fn process_sets(
             break;
         };
         feed_wait += next_t0.elapsed().as_secs_f64();
-        let set = match item {
-            Ok(set) => set,
+        let frame = match item {
+            Ok(frame) => frame,
             Err(e) => {
                 skipped_sets += 1;
                 last_error = Some(e);
@@ -156,17 +159,36 @@ pub fn process_sets(
         sets_consumed += 1;
         let i = sets_consumed;
         let render_t0 = Instant::now();
-        let Some(rendered) = renderer.render(&set, opts.debug_dir.is_some()) else {
-            render_secs += render_t0.elapsed().as_secs_f64();
-            continue;
+        // PGS display sets go through the stateful renderer (palettes,
+        // multi-object assembly); DVD subpictures are already a single
+        // rendered region.
+        let (pts_ms, rendered) = match frame {
+            SubtitleFrame::Pgs(set) => {
+                let Some(rendered) = renderer.render(&set, opts.debug_dir.is_some()) else {
+                    render_secs += render_t0.elapsed().as_secs_f64();
+                    continue;
+                };
+                (set.pts_ms, rendered)
+            }
+            SubtitleFrame::Dvd(spu) => {
+                if spu.is_menu {
+                    stats.menus_skipped += 1;
+                    continue;
+                }
+                (spu.pts_ms, spu.rendered_set())
+            }
         };
         if rendered.objects.is_empty() {
+            render_secs += render_t0.elapsed().as_secs_f64();
             continue;
+        }
+        if rendered.video_width > 0 && rendered.video_height > 0 {
+            video_size = Some((rendered.video_width, rendered.video_height));
         }
         stats.objects_total += rendered.objects.len();
         let frame_idx = frames.len();
         frames.push(Frame {
-            start_ms: set.pts_ms,
+            start_ms: pts_ms,
             objects: Vec::new(),
         });
 
@@ -253,7 +275,7 @@ pub fn process_sets(
         }
 
         if opts.verbose && last_report.elapsed() > Duration::from_secs(2) {
-            let t = set.pts_ms;
+            let t = pts_ms;
             eprintln!(
                 "  [{:.1}%] {}/{} frames, {} cues, t={:02}:{:02}:{:02}...",
                 (i as f64 / total.max(1) as f64) * 100.0,
@@ -289,7 +311,7 @@ pub fn process_sets(
 
     Ok(Processed {
         frames,
-        video_size: renderer.video_size(),
+        video_size: video_size.or_else(|| renderer.video_size()),
         stats,
         sets_consumed,
         skipped_sets,

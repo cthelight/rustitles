@@ -7,6 +7,7 @@ use libpgs::pgs::{
     CompositionObject, CompositionState, DisplaySet, DisplaySetBuilder, ObjectBitmap, PaletteEntry,
     PcsData, PdsData,
 };
+use rustitles::extract::SubtitleFrame;
 use rustitles::ocr::{Engine, EngineConfig};
 use rustitles::pipeline::{process_sets, OcrCache, PipelineOptions};
 
@@ -145,7 +146,7 @@ fn ocr_roundtrip_recognizes_rendered_text() {
         make_set(3000.0, &pixels, w, h),
     ];
     let mut cache = OcrCache::default();
-    let mut it = sets.iter().cloned().map(Ok);
+    let mut it = sets.iter().cloned().map(|s| Ok(SubtitleFrame::Pgs(s)));
     let processed = process_sets(
         &engine,
         &mut it,

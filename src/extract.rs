@@ -9,11 +9,41 @@ use anyhow::{bail, Context, Result};
 use libpgs::pgs::DisplaySet;
 use libpgs::{Extractor, PgsTrackInfo};
 
+use crate::dvdsub::DvdSubPicture;
 use crate::mkvpull::{MkvPuller, BATCH_SIZE};
+
+/// Bitmap subtitle format of a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleFormat {
+    /// Blu-ray Presentation Graphics (`S_HDMV/PGS`).
+    Pgs,
+    /// DVD-Video subpictures (`S_VOBSUB`, as written by MakeMKV).
+    VobSub,
+}
+
+impl SubtitleFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubtitleFormat::Pgs => "PGS",
+            SubtitleFormat::VobSub => "VobSub",
+        }
+    }
+}
+
+/// One subtitle frame from a stream: a PGS display set or a decoded DVD
+/// subpicture. Both end up as a single [`crate::render::RenderedSet`] in
+/// the pipeline.
+pub enum SubtitleFrame {
+    /// Blu-ray PGS display set (possibly multi-object).
+    Pgs(DisplaySet),
+    /// DVD-Video subpicture (one rectangular region).
+    Dvd(DvdSubPicture),
+}
 
 #[derive(Debug, Clone)]
 pub struct TrackInfo {
     pub track_id: u32,
+    pub format: SubtitleFormat,
     pub language: Option<String>,
     pub name: Option<String>,
     pub flag_default: bool,
@@ -25,6 +55,7 @@ impl From<&PgsTrackInfo> for TrackInfo {
     fn from(t: &PgsTrackInfo) -> Self {
         Self {
             track_id: t.track_id,
+            format: SubtitleFormat::Pgs,
             language: t.language.clone(),
             name: t.name.clone(),
             flag_default: t.flag_default.unwrap_or(false),
@@ -36,7 +67,7 @@ impl From<&PgsTrackInfo> for TrackInfo {
 
 pub fn select_track(tracks: &[TrackInfo]) -> Result<TrackInfo> {
     if tracks.is_empty() {
-        bail!("no PGS subtitle tracks found in the file");
+        bail!("no subtitle tracks found in the file");
     }
     if tracks.len() == 1 {
         return Ok(tracks[0].clone());
@@ -49,20 +80,20 @@ pub fn select_track(tracks: &[TrackInfo]) -> Result<TrackInfo> {
         .map(|t| format!("{} ({:?})", t.track_id, t.language))
         .collect();
     bail!(
-        "multiple PGS tracks found [{}]; pick one with --track",
+        "multiple subtitle tracks found [{}]; pick one with --track",
         list.join(", ")
     );
 }
 
 /// One-way message from a reader thread to the consuming pipeline.
 pub enum BatchMsg {
-    /// A batch of display sets in presentation order. `bytes_read` is the
+    /// A batch of subtitle frames in presentation order. `bytes_read` is the
     /// cumulative absolute number of bytes read from the file so far by
     /// this reader (metadata + data). `physical_bytes` is the cumulative
     /// bytes actually pulled from the file (includes buffer overfetch),
     /// and `read_wall_secs` the cumulative wall time spent reading.
     Batch {
-        sets: Vec<DisplaySet>,
+        frames: Vec<SubtitleFrame>,
         bytes_read: u64,
         physical_bytes: u64,
         read_calls: u64,
@@ -84,20 +115,20 @@ pub struct StreamStats {
     pub read_calls: u64,
     /// Wall time the reader threads spent in file I/O batches.
     pub read_wall_secs: f64,
-    /// Display sets delivered (Ok items).
-    pub sets: usize,
+    /// Subtitle frames delivered (Ok items).
+    pub frames: usize,
     /// Read/decode failures encountered and skipped.
     pub errors: Vec<String>,
 }
 
-/// Iterator over display sets produced by a background reader thread.
+/// Iterator over subtitle frames produced by a background reader thread.
 ///
 /// Batches arrive one or two ahead of consumption, so NFS reads of the next
 /// batch overlap with OCR of the current one. Dropping the stream signals
 /// the producer to stop reading.
 pub struct ChannelStream {
     rx: Option<mpsc::Receiver<BatchMsg>>,
-    pending: VecDeque<Result<DisplaySet, String>>,
+    pending: VecDeque<Result<SubtitleFrame, String>>,
     stats: StreamStats,
     total_upper: usize,
     served: usize,
@@ -139,7 +170,7 @@ impl ChannelStream {
 }
 
 impl Iterator for ChannelStream {
-    type Item = Result<DisplaySet, String>;
+    type Item = Result<SubtitleFrame, String>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(msg) = self.fatal.take() {
@@ -149,7 +180,7 @@ impl Iterator for ChannelStream {
             if let Some(item) = self.pending.pop_front() {
                 self.served += 1;
                 if item.is_ok() {
-                    self.stats.sets += 1;
+                    self.stats.frames += 1;
                 }
                 return Some(item);
             }
@@ -158,7 +189,7 @@ impl Iterator for ChannelStream {
             };
             match rx.recv() {
                 Ok(BatchMsg::Batch {
-                    sets,
+                    frames,
                     bytes_read,
                     physical_bytes,
                     read_calls,
@@ -170,7 +201,7 @@ impl Iterator for ChannelStream {
                     self.stats.read_calls = read_calls.max(self.stats.read_calls);
                     self.stats.read_wall_secs = read_wall_secs.max(self.stats.read_wall_secs);
                     self.stats.errors.extend(errors.iter().cloned());
-                    self.pending.extend(sets.into_iter().map(Ok));
+                    self.pending.extend(frames.into_iter().map(Ok));
                     // Surface read failures as Err items too, so consumers
                     // count them as skipped sets (position is approximate).
                     self.pending.extend(errors.into_iter().map(Err));
@@ -274,7 +305,7 @@ impl Source {
             .map(|p| p.cue_count(track_id, start_ms, end_ms))
     }
 
-    /// Stream `track_id`'s display sets in presentation order, read by a
+    /// Stream `track_id`'s subtitle frames in presentation order, read by a
     /// background thread with up to `read_workers` parallel file handles.
     pub fn pull(
         &self,
@@ -287,9 +318,27 @@ impl Source {
             Some(p) if p.cue_count(track_id, start_ms, end_ms) > 0 => {
                 p.pull(track_id, start_ms, end_ms, read_workers)
             }
-            // Sequential source, or this track has no cues: one background
-            // thread driving libpgs' extractor, still one batch ahead of OCR.
-            _ => legacy_stream(self.path.clone(), track_id, start_ms, end_ms),
+            _ => {
+                // VobSub tracks have no sequential fallback (libpgs' extractor
+                // is PGS-only), so a missing cue table is a hard error.
+                if self
+                    .tracks
+                    .iter()
+                    .any(|t| t.track_id == track_id && t.format == SubtitleFormat::VobSub)
+                {
+                    return ChannelStream::fatal(
+                        self.file_size,
+                        format!(
+                            "VobSub track {track_id} has no cue table in range; \
+                             VobSub extraction requires a muxed MKV with cues"
+                        ),
+                    );
+                }
+                // Sequential source, or this PGS track has no cues: one
+                // background thread driving libpgs' extractor, still one
+                // batch ahead of OCR.
+                legacy_stream(self.path.clone(), track_id, start_ms, end_ms)
+            }
         }
     }
 }
@@ -321,12 +370,12 @@ fn legacy_stream(
                 .with_history(false)
                 .with_track_filter(&[track_id])
                 .with_time_range(start_ms, end_ms);
-            let mut pending: Vec<DisplaySet> = Vec::new();
+            let mut pending: Vec<SubtitleFrame> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
 
             while let Some(item) = ex.next() {
                 match item {
-                    Ok(tds) => pending.push(tds.display_set),
+                    Ok(tds) => pending.push(SubtitleFrame::Pgs(tds.display_set)),
                     Err(e) => errors.push(e.to_string()),
                 }
                 if (pending.len() >= BATCH_SIZE || errors.len() >= 8)
@@ -347,14 +396,14 @@ fn legacy_stream(
 fn flush_batch(
     tx: &mpsc::SyncSender<BatchMsg>,
     ex: &Extractor,
-    pending: &mut Vec<DisplaySet>,
+    pending: &mut Vec<SubtitleFrame>,
     errors: &mut Vec<String>,
 ) -> bool {
     if pending.is_empty() && errors.is_empty() {
         return true;
     }
     tx.send(BatchMsg::Batch {
-        sets: std::mem::take(pending),
+        frames: std::mem::take(pending),
         bytes_read: ex.stats().bytes_read,
         physical_bytes: ex.stats().bytes_read,
         read_calls: 0,
