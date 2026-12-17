@@ -426,6 +426,10 @@ pub struct MkvPuller {
     dvd_sizes: HashMap<u64, (u16, u16)>,
     timestamp_scale: u64,
     cues: Vec<PgsCuePoint>,
+    /// Absolute position of the first Cluster, for the sequential
+    /// no-cue fallback scan.
+    first_cluster_position: Option<u64>,
+    segment_data_start: u64,
 }
 
 impl MkvPuller {
@@ -513,6 +517,8 @@ impl MkvPuller {
             dvd_sizes,
             timestamp_scale: info.timestamp_scale,
             cues,
+            first_cluster_position: layout.first_cluster_position,
+            segment_data_start: layout.segment_data_start,
         })
     }
 
@@ -535,6 +541,17 @@ impl MkvPuller {
                     && start_tick.is_none_or(|s| c.time >= s)
                     && end_tick.is_none_or(|e| c.time <= e)
             })
+            .count()
+    }
+
+    /// Total cue points referencing `track_id`, ignoring any time range.
+    /// Zero means the muxer's index does not cover this track at all
+    /// (MakeMKV indexes only the video track), even though its frames
+    /// may well be present in the clusters.
+    pub fn cue_count_total(&self, track_id: u32) -> usize {
+        self.cues
+            .iter()
+            .filter(|c| c.track_number == u64::from(track_id))
             .count()
     }
 
@@ -647,6 +664,193 @@ impl MkvPuller {
 
         match spawned {
             Ok(_) => ChannelStream::new(rx, file_size, total_upper),
+            Err(e) => {
+                ChannelStream::fatal(file_size, format!("failed to spawn reader thread: {e}"))
+            }
+        }
+    }
+
+    /// Sequential fallback for VobSub tracks the cue table does not cover.
+    ///
+    /// Some muxers index only the video track (MakeMKV among them), so the
+    /// subtitle frames are present in the clusters but invisible to the
+    /// cue-driven reader. This walks every Cluster in file order — one seek
+    /// per cluster, fully sequential reads within it — pulling this track's
+    /// blocks and decoding the SPU packets on the fly. A single reader
+    /// thread feeds the channel a batch ahead of consumption, like the
+    /// cue-based path and [`crate::extract`]'s legacy stream.
+    pub fn pull_sequential_vobsub(
+        &self,
+        track_id: u32,
+        start_ms: Option<f64>,
+        end_ms: Option<f64>,
+    ) -> ChannelStream {
+        let track_num = u64::from(track_id);
+        let dvd_video = self
+            .dvd_sizes
+            .get(&track_num)
+            .copied()
+            .unwrap_or((720, 480));
+        let compression = self.compression.get(&track_num).cloned();
+        let (start_tick, end_tick) = self.range_ticks(start_ms, end_ms);
+        // Without a first-cluster position (no Cluster seen while parsing
+        // the header), start at the Segment data and skip non-Cluster
+        // elements on the way.
+        let scan_start = self
+            .first_cluster_position
+            .unwrap_or(self.segment_data_start);
+        let (tx, rx) = mpsc::channel();
+        let path = self.path.clone();
+        let scale = self.timestamp_scale;
+        let file_size = self.file_size;
+        let meta_read = self.metadata_bytes_read;
+        let meta_physical = self.metadata_physical;
+        let meta_calls = self.metadata_read_calls;
+        let mut cum_physical = meta_physical;
+        let mut cum_calls = meta_calls;
+        let mut cum_wall = 0f64;
+
+        let spawned = thread::Builder::new()
+            .name(format!("rustitles-scan-t{track_id}"))
+            .spawn(move || {
+                let file = match File::open(&path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = tx.send(BatchMsg::Fatal(format!("open {}: {e}", path.display())));
+                        return;
+                    }
+                };
+                let (counting, io) = CountingReader::new(file);
+                let mut reader = SeekBufReader::with_capacity(WORKER_BUF_SIZE, counting);
+                // One SPU decoder for the whole stream: alpha tables
+                // persist across packets (FFmpeg semantics).
+                let mut dvd_decoder = DvdSubDecoder::new(dvd_video);
+                let track_nums = [track_num];
+                let mut frames: Vec<SubtitleFrame> = Vec::new();
+                let mut errors: Vec<String> = Vec::new();
+                let mut pos = scan_start;
+
+                'clusters: while pos < file_size {
+                    if reader.seek_to(pos).is_err() {
+                        break;
+                    }
+                    let id = match read_element_id(&mut reader) {
+                        Ok(id) => id,
+                        Err(_) => break,
+                    };
+                    let size = match read_element_size(&mut reader) {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    if id.value != ids::CLUSTER {
+                        // Past the last cluster: Cues, Tags, ... nothing
+                        // more to find. Unknown size means we cannot tell
+                        // where the element ends, so stop as well.
+                        if size.value == u64::MAX {
+                            break;
+                        }
+                        pos = reader.position() + size.value;
+                        continue;
+                    }
+                    if size.value == u64::MAX {
+                        errors.push(format!("unknown-size Cluster at byte {pos}"));
+                        break;
+                    }
+                    let data_start = reader.position();
+                    let data_end = data_start + size.value;
+
+                    // Prune by cluster timestamp when a time range is
+                    // given. Clusters are written in time order, so one
+                    // fully past the end means we are done; one fully
+                    // before the start can be skipped without reading.
+                    if let Some(ts) = peek_cluster_timestamp(&mut reader, data_start) {
+                        let ts = ts as i128;
+                        if start_tick.is_some_and(|s| ts < s as i128) {
+                            pos = data_end;
+                            continue;
+                        }
+                        if end_tick.is_some_and(|e| ts > e as i128) {
+                            break 'clusters;
+                        }
+                    }
+
+                    let t0 = Instant::now();
+                    match cluster::scan_cluster_for_pgs_sequential(
+                        &mut reader,
+                        data_start,
+                        size.value,
+                        &track_nums,
+                    ) {
+                        Ok(blocks) => {
+                            for b in blocks {
+                                let ts = b.timestamp as i128;
+                                if start_tick.is_some_and(|s| ts < s as i128)
+                                    || end_tick.is_some_and(|e| ts > e as i128)
+                                {
+                                    continue;
+                                }
+                                let decoded = match decode_block_data(&b.data, compression.as_ref())
+                                {
+                                    Some(d) => d,
+                                    None => {
+                                        errors.push(format!(
+                                            "content decompression failed for block at {:.0} ms",
+                                            ts_to_ms(b.timestamp, scale)
+                                        ));
+                                        continue;
+                                    }
+                                };
+                                let pts_ms = ts_to_ms(b.timestamp, scale);
+                                match dvd_decoder.decode(&decoded, pts_ms) {
+                                    Ok(Some(spu)) => frames.push(SubtitleFrame::Dvd(spu)),
+                                    Ok(None) => {}
+                                    Err(e) => errors
+                                        .push(format!("SPU decode failed at {pts_ms:.0} ms: {e}")),
+                                }
+                            }
+                        }
+                        Err(e) => errors.push(format!("cluster scan at byte {data_start}: {e}")),
+                    }
+                    // The counters are cumulative for this reader, so
+                    // re-base instead of accumulating deltas.
+                    cum_physical = meta_physical + io.physical();
+                    cum_calls = meta_calls + io.reads();
+                    cum_wall += t0.elapsed().as_secs_f64();
+
+                    if frames.len() >= BATCH_SIZE
+                        && tx
+                            .send(BatchMsg::Batch {
+                                frames: std::mem::take(&mut frames),
+                                bytes_read: meta_read + reader.bytes_read(),
+                                physical_bytes: cum_physical,
+                                read_calls: cum_calls,
+                                read_wall_secs: cum_wall,
+                                errors: std::mem::take(&mut errors),
+                            })
+                            .is_err()
+                    {
+                        break; // consumer dropped — stop scanning
+                    }
+                    pos = data_end;
+                }
+
+                if !frames.is_empty() || !errors.is_empty() {
+                    let _ = tx.send(BatchMsg::Batch {
+                        frames,
+                        bytes_read: meta_read + reader.bytes_read(),
+                        physical_bytes: cum_physical,
+                        read_calls: cum_calls,
+                        read_wall_secs: cum_wall,
+                        errors,
+                    });
+                }
+            });
+
+        match spawned {
+            Ok(_) => {
+                // The frame count is unknown until the scan finishes.
+                ChannelStream::new(rx, file_size, 0)
+            }
             Err(e) => {
                 ChannelStream::fatal(file_size, format!("failed to spawn reader thread: {e}"))
             }
@@ -921,6 +1125,31 @@ fn cue_blocks<R: Read + Seek>(
             reader, data_start, size.value, track_nums,
         )?)
     }
+}
+
+/// Read a Cluster's Timestamp child without consuming the cluster.
+///
+/// The reader is repositioned back to `data_start` afterwards so
+/// [`cluster::scan_cluster_for_pgs_sequential`] can read the Timestamp
+/// itself; the seek back lands inside the BufReader buffer, so it costs
+/// no extra I/O. Returns `None` when the first child is not a Timestamp
+/// (then no cluster-level range pruning is possible).
+fn peek_cluster_timestamp<R: Read + Seek>(
+    reader: &mut SeekBufReader<R>,
+    data_start: u64,
+) -> Option<u64> {
+    reader.seek_to(data_start).ok()?;
+    let id = read_element_id(reader).ok()?;
+    if id.value != ids::TIMESTAMP {
+        return None;
+    }
+    let size = read_element_size(reader).ok()?;
+    if size.value == 0 || size.value > 8 {
+        return None;
+    }
+    let ts = reader.read_uint_be(size.value as usize).ok()?;
+    let _ = reader.seek_to(data_start);
+    Some(ts)
 }
 
 /// Decode a block payload according to the track's content encoding.

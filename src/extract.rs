@@ -289,24 +289,42 @@ impl Source {
     }
 
     /// Upper bound on the number of display sets `track_id` will yield,
-    /// when known (cue count for MKV). `None` for sequential sources.
+    /// when known (cue count for MKV). `None` when the count is unknown:
+    /// sequential sources, or MKV tracks the cue table does not cover at
+    /// all (see [`Source::pull`]).
     pub fn estimate_sets(
         &self,
         track_id: u32,
         start_ms: Option<f64>,
         end_ms: Option<f64>,
     ) -> Option<usize> {
-        // The MKV cue count is authoritative: a 0 means there are truly no cues
-        // in range, so the caller can skip the track instead of falling back to
-        // a full sequential scan of the file. `None` only for sequential sources,
-        // where the count is unknown.
-        self.mkv
-            .as_ref()
-            .map(|p| p.cue_count(track_id, start_ms, end_ms))
+        // The MKV cue count is authoritative: a 0 in range means the track
+        // is truly empty there, so the caller can skip it instead of
+        // falling back to a full sequential scan of the file. Exception:
+        // muxers that only index the video track (MakeMKV) leave VobSub
+        // tracks with zero cues although their frames are present — for
+        // those the sequential cluster scan may still find something, so
+        // the count is unknown rather than zero.
+        let puller = self.mkv.as_ref()?;
+        let n = puller.cue_count(track_id, start_ms, end_ms);
+        if n == 0 && puller.cue_count_total(track_id) == 0 && self.is_vobsub(track_id) {
+            None
+        } else {
+            Some(n)
+        }
+    }
+
+    fn is_vobsub(&self, track_id: u32) -> bool {
+        self.tracks
+            .iter()
+            .any(|t| t.track_id == track_id && t.format == SubtitleFormat::VobSub)
     }
 
     /// Stream `track_id`'s subtitle frames in presentation order, read by a
     /// background thread with up to `read_workers` parallel file handles.
+    ///
+    /// VobSub tracks the cue table does not cover (MakeMKV indexes only the
+    /// video track) fall back to a single-threaded sequential cluster scan.
     pub fn pull(
         &self,
         track_id: u32,
@@ -319,20 +337,18 @@ impl Source {
                 p.pull(track_id, start_ms, end_ms, read_workers)
             }
             _ => {
-                // VobSub tracks have no sequential fallback (libpgs' extractor
-                // is PGS-only), so a missing cue table is a hard error.
-                if self
-                    .tracks
-                    .iter()
-                    .any(|t| t.track_id == track_id && t.format == SubtitleFormat::VobSub)
-                {
-                    return ChannelStream::fatal(
-                        self.file_size,
-                        format!(
-                            "VobSub track {track_id} has no cue table in range; \
-                             VobSub extraction requires a muxed MKV with cues"
+                if self.is_vobsub(track_id) {
+                    // No cue point references this track: either the muxer
+                    // only indexes video (MakeMKV) or the file has no cue
+                    // table at all. Walk the clusters sequentially instead
+                    // of giving up — the frames are still in there.
+                    return match &self.mkv {
+                        Some(p) => p.pull_sequential_vobsub(track_id, start_ms, end_ms),
+                        None => ChannelStream::fatal(
+                            self.file_size,
+                            format!("VobSub track {track_id}: only MKV containers are supported"),
                         ),
-                    );
+                    };
                 }
                 // Sequential source, or this PGS track has no cues: one
                 // background thread driving libpgs' extractor, still one
