@@ -301,13 +301,14 @@ impl Source {
         // The MKV cue count is authoritative: a 0 in range means the track
         // is truly empty there, so the caller can skip it instead of
         // falling back to a full sequential scan of the file. Exception:
-        // muxers that only index the video track (MakeMKV) leave VobSub
-        // tracks with zero cues although their frames are present — for
-        // those the sequential cluster scan may still find something, so
-        // the count is unknown rather than zero.
+        // muxers that do not index a track at all (MakeMKV leaves VobSub
+        // tracks unindexed on DVD rips) leave the count at zero although
+        // frames are present in the clusters — for those the sequential
+        // fallback may still find something, so the count is unknown
+        // rather than zero.
         let puller = self.mkv.as_ref()?;
         let n = puller.cue_count(track_id, start_ms, end_ms);
-        if n == 0 && puller.cue_count_total(track_id) == 0 && self.is_vobsub(track_id) {
+        if n == 0 && puller.cue_count_total(track_id) == 0 {
             None
         } else {
             Some(n)
@@ -323,8 +324,9 @@ impl Source {
     /// Stream `track_id`'s subtitle frames in presentation order, read by a
     /// background thread with up to `read_workers` parallel file handles.
     ///
-    /// VobSub tracks the cue table does not cover (MakeMKV indexes only the
-    /// video track) fall back to a single-threaded sequential cluster scan.
+    /// Tracks the cue table does not cover at all (some muxers index only
+    /// the video track) fall back to a sequential scan: libpgs' extractor
+    /// for PGS, our own cluster walk for VobSub.
     pub fn pull(
         &self,
         track_id: u32,
