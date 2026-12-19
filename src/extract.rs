@@ -173,9 +173,6 @@ impl Iterator for ChannelStream {
     type Item = Result<SubtitleFrame, String>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(msg) = self.fatal.take() {
-            return Some(Err(msg));
-        }
         loop {
             if let Some(item) = self.pending.pop_front() {
                 self.served += 1;
@@ -185,7 +182,12 @@ impl Iterator for ChannelStream {
                 return Some(item);
             }
             let Some(rx) = &self.rx else {
-                return None;
+                // No channel left: deliver a fatal error recorded when the
+                // producer reported one before reporting end of stream.
+                // Buffered frames are served first (popped above), so the
+                // error never swallows data — and data never swallows the
+                // error.
+                return self.fatal.take().map(Err);
             };
             match rx.recv() {
                 Ok(BatchMsg::Batch {
@@ -429,4 +431,76 @@ fn flush_batch(
         errors: std::mem::take(errors),
     })
     .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(pts_ms: f64) -> SubtitleFrame {
+        SubtitleFrame::Dvd(DvdSubPicture {
+            pts_ms,
+            video_width: 720,
+            video_height: 480,
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            ink: vec![0; 16],
+            is_menu: false,
+        })
+    }
+
+    fn batch(frames: Vec<SubtitleFrame>) -> BatchMsg {
+        BatchMsg::Batch {
+            frames,
+            bytes_read: 0,
+            physical_bytes: 0,
+            read_calls: 0,
+            read_wall_secs: 0.0,
+            errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fatal_without_pending_surfaces_as_error() {
+        // A fatal error arriving while the buffer is empty must surface as
+        // an Err item, not be swallowed as a clean end of stream.
+        let (tx, rx) = mpsc::channel();
+        tx.send(BatchMsg::Fatal("boom".to_string())).unwrap();
+        drop(tx);
+        let items: Vec<_> = ChannelStream::new(rx, 0, 0).collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].as_ref().err(), Some(&"boom".to_string()));
+    }
+
+    #[test]
+    fn buffered_frames_are_served_before_fatal() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(batch(vec![frame(0.0), frame(100.0)])).unwrap();
+        tx.send(BatchMsg::Fatal("boom".to_string())).unwrap();
+        drop(tx);
+        let items: Vec<_> = ChannelStream::new(rx, 0, 0).collect();
+        assert_eq!(items.len(), 3, "two buffered frames, then the error");
+        assert!(items[0].is_ok() && items[1].is_ok());
+        assert_eq!(items[2].as_ref().err(), Some(&"boom".to_string()));
+    }
+
+    #[test]
+    fn fatal_constructor_path_still_errors() {
+        let stream = ChannelStream::fatal(0, "early".to_string());
+        let items: Vec<_> = stream.collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].as_ref().err(), Some(&"early".to_string()));
+    }
+
+    #[test]
+    fn clean_eof_yields_no_error_item() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(batch(vec![frame(0.0)])).unwrap();
+        drop(tx);
+        let items: Vec<_> = ChannelStream::new(rx, 0, 0).collect();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_ok());
+    }
 }
