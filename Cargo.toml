@@ -17,6 +17,11 @@ clap = { version = "4.5", features = ["derive"] }
 anyhow = "1"
 serde_json = "1"
 flate2 = "1"
+# Audio-track speech recognition (--speech): pure-Rust demuxing/decoding
+# (MKV/WebM, WAV, OGG, MP4) + whisper.cpp bindings for the ASR itself.
+symphonia = { version = "0.6", features = ["aac", "mpa", "isomp4"] }
+whisper-rs = "0.16"
+ureq = "3"
 
 [dev-dependencies]
 ab_glyph = "0.2"
