@@ -6,6 +6,8 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
 
+use rustitles::asr::{segments_to_events, whisper};
+use rustitles::audio::{select_audio_track, AudioSource, AudioTrackInfo};
 use rustitles::events::{build_events, Frame};
 use rustitles::extract::{select_track, Source, TrackInfo};
 use rustitles::ocr::{Engine, EngineConfig};
@@ -16,17 +18,19 @@ use rustitles::pipeline::{process_sets, OcrCache, PipelineOptions, DEFAULT_BATCH
 #[command(
     name = "rustitles",
     version,
-    about = "Convert Blu-ray PGS and DVD VobSub bitmap subtitles in MKV/M2TS/SUP files to text-based SRT/ASS"
+    about = "Convert Blu-ray PGS and DVD VobSub bitmap subtitles in MKV/M2TS/SUP files to \
+             text-based SRT/ASS; with --speech, transcribe an audio track instead"
 )]
 struct Cli {
-    /// Input file (MKV, M2TS/TS, or SUP)
+    /// Input file (MKV, M2TS/TS, SUP, or an audio file with --speech)
     input: PathBuf,
 
-    /// List subtitle tracks and exit
+    /// List subtitle tracks (audio tracks with --speech) and exit
     #[arg(long)]
     list: bool,
 
-    /// Track number(s) to convert (comma-separated; default: auto)
+    /// Track number(s) to convert (comma-separated; default: auto).
+    /// With --speech: the audio track to transcribe (single track).
     #[arg(short, long, value_delimiter = ',')]
     track: Option<Vec<u32>>,
 
@@ -40,6 +44,8 @@ struct Cli {
 
     /// Tesseract language code (e.g. eng, deu, fra).
     /// Default: auto-detect from the subtitle track's language.
+    /// With --speech: a whisper language code (e.g. en, de, ja); the track's
+    /// language is used when omitted.
     #[arg(short, long)]
     lang: Option<String>,
 
@@ -55,7 +61,9 @@ struct Cli {
     #[arg(long)]
     end: Option<f64>,
 
-    /// Number of OCR worker threads (default: min(CPU count, 8))
+    /// Number of OCR worker threads (default: min(CPU count, 8)).
+    /// With --speech: whisper inference threads, clamped to the logical
+    /// CPU count (ggml's spin-waiting threads thrash when oversubscribed).
     #[arg(long)]
     workers: Option<usize>,
 
@@ -79,6 +87,66 @@ struct Cli {
     /// Verbose progress output
     #[arg(short, long)]
     verbose: bool,
+
+    /// Transcribe the input's audio track to subtitles (speech-to-text)
+    /// instead of OCR'ing bitmap subtitles.
+    #[arg(long)]
+    speech: bool,
+
+    /// Whisper model file (GGML). Default: the standard base model,
+    /// downloaded to the cache dir on first use.
+    #[arg(long)]
+    model: Option<PathBuf>,
+
+    /// Whisper model size preset for --speech (default: base; the
+    /// .en variant is used when the language resolves to English).
+    /// Downloaded to the cache dir on first use. Ignored with --model.
+    #[arg(long, value_enum, value_name = "SIZE")]
+    model_size: Option<ModelSize>,
+
+    /// Beam search width for --speech (default: greedy decoding).
+    /// Slower (roughly linear in N), slightly more accurate.
+    #[arg(long, value_name = "N")]
+    beam: Option<usize>,
+
+    /// Decode VAD windows with K concurrent worker threads (each holds
+    /// its own whisper state; model weights stay shared). Default: auto
+    /// — split the --workers budget so every worker keeps >= 4 threads.
+    /// Only meaningful with --vad.
+    #[arg(long, value_name = "K")]
+    asr_parallel: Option<usize>,
+
+    /// Use voice activity detection for --speech: decode only speech
+    /// spans in <= 30 s windows. Strongly recommended for audio longer
+    /// than ~10 minutes, where plain decoding accumulates timestamp
+    /// drift (downloads a small VAD model on first use).
+    #[arg(long)]
+    vad: bool,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelSize {
+    Tiny,
+    Base,
+    Small,
+    Medium,
+    /// large-v3 (~3 GB, slow on CPU).
+    Large,
+    /// large-v3-turbo (~1.6 GB, near-large quality, faster).
+    Turbo,
+}
+
+impl ModelSize {
+    fn as_str(self) -> &'static str {
+        match self {
+            ModelSize::Tiny => "tiny",
+            ModelSize::Base => "base",
+            ModelSize::Small => "small",
+            ModelSize::Medium => "medium",
+            ModelSize::Large => "large",
+            ModelSize::Turbo => "turbo",
+        }
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +166,10 @@ impl Format {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if cli.speech {
+        return run_speech(&cli);
+    }
 
     let t0 = Instant::now();
     let t_open = Instant::now();
@@ -351,7 +423,7 @@ fn main() -> Result<()> {
         play_res = processed.video_size.unwrap_or(play_res);
         let cues_written = match cli.format {
             Format::Srt => srt::write_srt(&events, &out_path)?,
-            Format::Ass => ass::write_ass(&events, play_res, &out_path)?,
+            Format::Ass => ass::write_ass(&events, play_res, ass::Layout::Positioned, &out_path)?,
         };
         eprintln!("Wrote {cues_written} cues to {}", out_path.display());
         total_cues += cues_written;
@@ -424,6 +496,153 @@ fn main() -> Result<()> {
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>(),
             "track_languages": track_langs,
+            "format": cli.format.as_str(),
+        });
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+    }
+    Ok(())
+}
+
+/// `--speech`: decode one audio track and transcribe it with whisper.cpp.
+/// Bypasses the bitmap-subtitle pipeline entirely (Source/libpgs), since
+/// audio-only inputs have no PGS/VobSub tracks to extract.
+fn run_speech(cli: &Cli) -> Result<()> {
+    let t0 = Instant::now();
+    let t_open = Instant::now();
+    let source = AudioSource::open(&cli.input)
+        .with_context(|| format!("failed to open {}", cli.input.display()))?;
+    let open_secs = t_open.elapsed().as_secs_f64();
+    let tracks = source.tracks();
+
+    if cli.list {
+        print_audio_tracks(&cli.input, tracks);
+        return Ok(());
+    }
+
+    let track = select_audio_track(tracks, cli.track.as_deref())?;
+    eprintln!(
+        "Audio track {}: {} {} {}",
+        track.track_id,
+        track.codec.as_deref().unwrap_or("?"),
+        track.language.as_deref().unwrap_or("und"),
+        track.name.as_deref().unwrap_or("")
+    );
+
+    // Whisper language: explicit --lang wins, else the track's Matroska
+    // language; anything whisper does not know maps to auto-detect.
+    let lang = match &cli.lang {
+        Some(l) => match whisper::whisper_language_for(l) {
+            Some(w) => Some(w),
+            None => {
+                eprintln!("warning: --lang '{l}' is not a language whisper knows; auto-detecting");
+                None
+            }
+        },
+        None => track
+            .language
+            .as_deref()
+            .and_then(whisper::whisper_language_for),
+    };
+
+    let t_decode = Instant::now();
+    let audio = source.decode(track, cli.start, cli.end)?;
+    let decode_secs = t_decode.elapsed().as_secs_f64();
+    let audio_secs = audio.samples.len() as f64 / rustitles::audio::TARGET_RATE as f64;
+    eprintln!(
+        "Decoded {:.1}s of 16 kHz mono audio in {decode_secs:.2}s",
+        audio_secs
+    );
+
+    let model_path = whisper::resolve_model(
+        cli.model.as_deref(),
+        cli.model_size.map(|m| m.as_str()),
+        lang,
+    )?;
+    let vad_path = if cli.vad {
+        Some(whisper::resolve_vad_model()?)
+    } else {
+        None
+    };
+    if vad_path.is_none() && audio_secs > 600.0 {
+        eprintln!(
+            "note: {} min of audio without --vad; long-form decoding can drift \
+             timestamps by several seconds. Consider --vad for accurate timing.",
+            (audio_secs / 60.0).round() as u64
+        );
+    }
+
+    let t_load = Instant::now();
+    let mut engine = whisper::Engine::load(&model_path)
+        .with_context(|| format!("failed to load model {}", model_path.display()))?;
+    let load_secs = t_load.elapsed().as_secs_f64();
+    eprintln!("Loaded model {} in {load_secs:.2}s", model_path.display());
+
+    // Measured sweet spot: whisper decoding is memory-bandwidth-bound, so
+    // spreading threads over VAD windows beat using every core on a
+    // 12-thread laptop (21 s vs 23 s on a 5-min slice). Larger budgets
+    // are hard-clamped inside `transcribe` to the logical core count —
+    // ggml's spin-waiting threads make oversubscription thrash badly
+    // (measured: 16 threads on 12 CPUs ran >20x slower).
+    let threads = cli.workers.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4)
+    });
+    let t_asr = Instant::now();
+    let segments = engine.transcribe(
+        &audio.samples,
+        lang,
+        threads,
+        cli.beam,
+        cli.asr_parallel,
+        vad_path.as_deref(),
+    )?;
+    let asr_secs = t_asr.elapsed().as_secs_f64();
+    let n_segments = segments.len();
+    eprintln!("Recognized {n_segments} segment(s) in {asr_secs:.1}s");
+
+    let events = segments_to_events(segments, audio.first_sample_ms);
+    if events.is_empty() {
+        bail!("speech recognition produced no text (no speech in the selected range?)");
+    }
+
+    let stem = cli
+        .input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "speech".into());
+    let out_path = cli
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("{stem}.{}", cli.format.as_str())));
+    let cues_written = match cli.format {
+        Format::Srt => srt::write_srt(&events, &out_path)?,
+        // ASR cues have no screen positions; centre them at the bottom.
+        Format::Ass => ass::write_ass(&events, (1920, 1080), ass::Layout::Centred, &out_path)?,
+    };
+    eprintln!("Wrote {cues_written} cues to {}", out_path.display());
+
+    if cli.json {
+        let stats = serde_json::json!({
+            "input": cli.input.display().to_string(),
+            "mode": "speech",
+            "audio_track": track.track_id,
+            "audio_codec": track.codec,
+            "language": lang,
+            "audio_secs": audio_secs,
+            "segments": n_segments,
+            "cues": cues_written,
+            "model": model_path.display().to_string(),
+            "vad": vad_path.is_some(),
+            "beam": cli.beam.unwrap_or(0),
+            "asr_parallel": cli.asr_parallel.unwrap_or(0),
+            "asr_workers": threads,
+            "open_secs": open_secs,
+            "decode_secs": decode_secs,
+            "model_load_secs": load_secs,
+            "asr_secs": asr_secs,
+            "total_secs": t0.elapsed().as_secs_f64(),
+            "output": out_path.display().to_string(),
             "format": cli.format.as_str(),
         });
         println!("{}", serde_json::to_string_pretty(&stats)?);
@@ -514,6 +733,38 @@ fn print_tracks(input: &std::path::Path, tracks: &[TrackInfo]) {
             } else {
                 format!("[{}]", flags.join(","))
             }
+        );
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn print_audio_tracks(input: &std::path::Path, tracks: &[AudioTrackInfo]) {
+    println!("Audio tracks in {}:", input.display());
+    if tracks.is_empty() {
+        println!("  (none found)");
+        return;
+    }
+    for t in tracks {
+        let lang = t.language.as_deref().unwrap_or("-");
+        let codec = t.codec.as_deref().unwrap_or("?");
+        let channels = t
+            .channels
+            .map(|c| format!("{c}ch"))
+            .unwrap_or_else(|| "?".to_string());
+        let rate = t
+            .sample_rate
+            .map(|r| format!("{r} Hz"))
+            .unwrap_or_else(|| "?".to_string());
+        let name = t.name.as_deref().unwrap_or("");
+        println!(
+            "  track {:<4} {:<12} {:<6} {:<5} {:<10} {:<24} {}",
+            t.track_id,
+            codec,
+            lang,
+            channels,
+            rate,
+            if name.is_empty() { "-" } else { name },
+            if t.flag_default { "[default]" } else { "" }
         );
     }
     let _ = std::io::stdout().flush();

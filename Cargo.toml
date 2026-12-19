@@ -2,7 +2,7 @@
 name = "rustitles"
 version = "0.1.0"
 edition = "2021"
-description = "Convert Blu-ray PGS (bitmap) subtitles in MKV/M2TS/SUP files to text-based SRT/ASS subtitles"
+description = "Convert Blu-ray PGS (bitmap) subtitles in MKV/M2TS/SUP files to text-based SRT/ASS, or transcribe audio tracks with Whisper (--speech)"
 license = "MIT"
 
 [[bin]]
