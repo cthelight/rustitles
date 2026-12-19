@@ -256,7 +256,11 @@ additionally needs:
   `vulkan-headers`), Windows: a [Vulkan SDK](https://vulkan.lunarg.com/) with
   `VULKAN_SDK` set.
 - **`glslc`** (shader compiler): packaged on Fedora/Debian/Ubuntu/Arch as
-  `glslc`.
+  `glslc`. ggml's cmake requires exactly those two up front
+  (`find_package(Vulkan COMPONENTS glslc REQUIRED)`) and the build links the
+  loader. Nothing else is needed: `spirv-tools` is not referenced by ggml at
+  all, and `clang-devel` is overkill — `clang-libs` alone suffices for
+  bindgen (verified on Fedora 44).
 
 The resulting binary needs the Vulkan **loader** (`libvulkan.so.1`) at
 runtime but no GPU-specific libraries; machines without it should use the
@@ -269,6 +273,35 @@ in a shared target dir recompiles whisper.cpp every time), and
 `make install-vulkan` installs the GPU binary to `$(PREFIX)/bin/rustitles`
 — same name and path as the CPU install, so it replaces it; pick the
 flavour you want on `$PATH`.
+
+**Troubleshooting**: if the vulkan build fails with `E0432: unresolved
+imports whisper_rs_sys::ggml_backend_vk_*`, the FFI bindings were
+generated *without* Vulkan support: whisper-rs-sys silently falls back to
+its bundled CPU-only bindings whenever bindgen cannot run (e.g.
+`clang-libs` missing) and caches the result — and since its build script
+only watches `wrapper.h`, installing the missing packages afterwards does
+not invalidate that cache. Install the dependencies, force the bindings to
+regenerate, and rebuild:
+
+```sh
+# quick: regenerate just the two whisper crates (mind the target dir!)
+CARGO_TARGET_DIR=target/vulkan cargo clean -p whisper-rs-sys -p whisper-rs
+make vulkan
+
+# definitive: wipe every cached artefact and rebuild from scratch
+rm -rf target   # covers target/ and target/vulkan/
+make vulkan
+```
+
+Partial deletions are not enough: cargo keeps the fingerprints and rlibs in
+`.fingerprint/` and `deps/` separately from `build/`, so removing just the
+build directory leaves whisper-rs-sys "fresh" and the stale CPU-only
+bindings in place. The full wipe is what actually resolved this on a real
+machine.
+
+If it still fails, the real bindgen error is printed during the build as
+a `cargo:warning` ("Unable to generate bindings: ...") — capture it with
+`make vulkan 2>&1 | tee build.log` and grep for it.
 
 ## Project layout
 
