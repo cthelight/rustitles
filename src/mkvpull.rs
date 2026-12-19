@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use flate2::read::ZlibDecoder;
 use libpgs::ebml::{ids, read_element_id, read_element_size};
 use libpgs::error::PgsError;
@@ -42,6 +42,30 @@ const PGS_CODEC_ID: &str = "S_HDMV/PGS";
 /// For VobSub tracks MakeMKV copies the .idx header (`size: WxH`,
 /// `palette: ...`) in here.
 const CODEC_PRIVATE: u64 = 0x63A0;
+
+/// TrackType value of audio tracks (libpgs only exports the subtitle one).
+const TRACK_TYPE_AUDIO: u64 = 0x2;
+
+/// EBML element ID of TrackEntry/Audio (not exposed by libpgs).
+const AUDIO_ELEMENT: u64 = 0xE1;
+/// EBML element ID of Audio/SamplingFrequency (IEEE-754 double, 8 bytes).
+const SAMPLING_FREQUENCY: u64 = 0xB5;
+/// EBML element ID of Audio/Channels.
+const CHANNELS: u64 = 0x9F;
+
+/// An audio track from the Tracks element.
+#[derive(Debug, Clone)]
+pub struct MkvAudioTrack {
+    pub track_number: u64,
+    /// CodecID string, e.g. `A_AAC`, `A_AC3`, `A_DTS`.
+    pub codec_id: Option<String>,
+    pub language: Option<String>,
+    pub name: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub flag_default: Option<bool>,
+    pub flag_forced: Option<bool>,
+}
 
 /// A subtitle track from the Tracks element (PGS or VobSub).
 struct MkvSubtitleTrack {
@@ -193,6 +217,161 @@ fn parse_subtitle_track_entry<R: Read + Seek>(
         compression,
         video_size,
     }))
+}
+
+/// Parse the Tracks element and return all audio tracks.
+fn parse_audio_tracks<R: Read + Seek>(
+    reader: &mut SeekBufReader<R>,
+    tracks_position: u64,
+) -> Result<Vec<MkvAudioTrack>, PgsError> {
+    reader.seek_to(tracks_position)?;
+
+    let id = read_element_id(reader)?;
+    if id.value != ids::TRACKS {
+        return Err(PgsError::InvalidMkv("expected Tracks element".into()));
+    }
+    let size = read_element_size(reader)?;
+    let end = reader.position() + size.value;
+
+    let mut tracks = Vec::new();
+    while reader.position() < end {
+        let child_id = read_element_id(reader)?;
+        let child_size = read_element_size(reader)?;
+        if child_id.value == ids::TRACK_ENTRY {
+            if let Some(track) =
+                parse_audio_track_entry(reader, reader.position(), child_size.value)?
+            {
+                tracks.push(track);
+            }
+        } else {
+            reader.skip(child_size.value)?;
+        }
+    }
+    Ok(tracks)
+}
+
+fn parse_audio_track_entry<R: Read + Seek>(
+    reader: &mut SeekBufReader<R>,
+    data_start: u64,
+    data_size: u64,
+) -> Result<Option<MkvAudioTrack>, PgsError> {
+    let end = data_start + data_size;
+
+    let mut track_number: Option<u64> = None;
+    let mut track_type: Option<u64> = None;
+    let mut codec_id: Option<String> = None;
+    let mut language: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut flag_default: Option<bool> = None;
+    let mut flag_forced: Option<bool> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut channels: Option<u16> = None;
+
+    while reader.position() < end {
+        let child_id = read_element_id(reader)?;
+        let child_size = read_element_size(reader)?;
+        match child_id.value {
+            ids::TRACK_NUMBER => {
+                track_number = Some(reader.read_uint_be(child_size.value as usize)?);
+            }
+            ids::TRACK_TYPE => {
+                track_type = Some(reader.read_uint_be(child_size.value as usize)?);
+            }
+            ids::CODEC_ID => {
+                codec_id = Some(reader.read_string(child_size.value as usize)?);
+            }
+            ids::TRACK_NAME => {
+                name = Some(reader.read_string(child_size.value as usize)?);
+            }
+            ids::FLAG_DEFAULT => {
+                flag_default = Some(reader.read_uint_be(child_size.value as usize)? == 1);
+            }
+            ids::FLAG_FORCED => {
+                flag_forced = Some(reader.read_uint_be(child_size.value as usize)? == 1);
+            }
+            ids::LANGUAGE | ids::LANGUAGE_BCP47 => {
+                language = Some(reader.read_string(child_size.value as usize)?);
+            }
+            AUDIO_ELEMENT => {
+                let (sr, ch) = parse_audio_element(reader, reader.position(), child_size.value)?;
+                sample_rate = sr;
+                channels = ch;
+            }
+            _ => {
+                reader.skip(child_size.value)?;
+            }
+        }
+    }
+
+    if track_type != Some(TRACK_TYPE_AUDIO) {
+        return Ok(None);
+    }
+    let track_number = track_number
+        .ok_or_else(|| PgsError::InvalidMkv("audio track missing TrackNumber".into()))?;
+
+    // Same minimal BCP-47 handling as for subtitle tracks.
+    let language = language
+        .filter(|l| l != "und")
+        .map(|l| {
+            l.to_ascii_lowercase()
+                .split('-')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .filter(|l| !l.is_empty());
+
+    Ok(Some(MkvAudioTrack {
+        track_number,
+        codec_id,
+        language,
+        name,
+        sample_rate,
+        channels,
+        flag_default,
+        flag_forced,
+    }))
+}
+
+/// Parse TrackEntry/Audio: sampling frequency (float) and channel count.
+fn parse_audio_element<R: Read + Seek>(
+    reader: &mut SeekBufReader<R>,
+    data_start: u64,
+    data_size: u64,
+) -> Result<(Option<u32>, Option<u16>), PgsError> {
+    let end = data_start + data_size;
+
+    let mut sample_rate: Option<u32> = None;
+    let mut channels: Option<u16> = None;
+    while reader.position() < end {
+        let child_id = read_element_id(reader)?;
+        let child_size = read_element_size(reader)?;
+        match child_id.value {
+            // SamplingFrequency is an IEEE-754 double (8 bytes, big-endian);
+            // mkvtoolnix, ffmpeg and symphonia all agree on this encoding.
+            SAMPLING_FREQUENCY if child_size.value == 8 => {
+                let bytes = reader.read_bytes(8)?;
+                let mut bits = 0u64;
+                for &b in &bytes {
+                    bits = (bits << 8) | b as u64;
+                }
+                let f = f64::from_bits(bits);
+                if f > 0.0 && f < 1_000_000.0 {
+                    sample_rate = Some(f.round() as u32);
+                }
+            }
+            CHANNELS if child_size.value > 0 && child_size.value <= 4 => {
+                let v = reader.read_uint_be(child_size.value as usize)?;
+                if v > 0 && v <= u64::from(u16::MAX) {
+                    channels = Some(v as u16);
+                }
+            }
+            _ => {
+                reader.skip(child_size.value)?;
+            }
+        }
+    }
+    Ok((sample_rate, channels))
 }
 
 /// Parse ContentEncodings → ContentEncoding → ContentCompression (same
@@ -421,6 +600,7 @@ pub struct MkvPuller {
     metadata_physical: u64,
     metadata_read_calls: u64,
     tracks: Vec<TrackInfo>,
+    audio_tracks: Vec<MkvAudioTrack>,
     compression: HashMap<u64, ContentCompAlgo>,
     /// VobSub tracks: canvas size from CodecPrivate (default 720x480).
     dvd_sizes: HashMap<u64, (u16, u16)>,
@@ -449,12 +629,9 @@ impl MkvPuller {
             .tracks_position
             .ok_or_else(|| anyhow::anyhow!("Tracks element not found in {}", path.display()))?;
         let sub_tracks = parse_subtitle_tracks(&mut reader, tracks_pos)?;
-        if sub_tracks.is_empty() {
-            bail!(
-                "no PGS or VobSub subtitle tracks found in {}",
-                path.display()
-            );
-        }
+        // Audio-only files (no subtitle tracks) are valid for --speech; the
+        // subtitle flow errors out later in `extract::select_track`.
+        let audio_tracks = parse_audio_tracks(&mut reader, tracks_pos)?;
         let sub_track_numbers: Vec<u64> = sub_tracks.iter().map(|t| t.track_number).collect();
 
         let mut compression = HashMap::new();
@@ -513,6 +690,7 @@ impl MkvPuller {
             metadata_physical,
             metadata_read_calls,
             tracks,
+            audio_tracks,
             compression,
             dvd_sizes,
             timestamp_scale: info.timestamp_scale,
@@ -524,6 +702,11 @@ impl MkvPuller {
 
     pub fn tracks(&self) -> &[TrackInfo] {
         &self.tracks
+    }
+
+    /// Audio tracks parsed from the Tracks element (for `--speech`).
+    pub fn audio_tracks(&self) -> &[MkvAudioTrack] {
+        &self.audio_tracks
     }
 
     pub fn file_size(&self) -> u64 {
