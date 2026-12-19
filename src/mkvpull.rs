@@ -753,9 +753,10 @@ impl MkvPuller {
     ///
     /// A producer thread batches the track's cues in groups of
     /// [`BATCH_SIZE`] and reads each batch with up to `workers` parallel
-    /// file handles; the resulting frames are sent over a channel one batch
-    /// ahead of consumption, so NFS reads of batch k+1 overlap with the
-    /// OCR of batch k.
+    /// file handles; the resulting frames are sent over a channel bounded
+    /// to two batches, so NFS reads of batch k+1 overlap with the OCR of
+    /// batch k while the producer cannot run further ahead of consumption
+    /// (same bound as [`crate::extract`]'s legacy stream).
     pub fn pull(
         &self,
         track_id: u32,
@@ -788,7 +789,7 @@ impl MkvPuller {
             .collect();
         let total_upper = cues.len();
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(2);
         let path = self.path.clone();
         let compression = self.compression.clone();
         let scale = self.timestamp_scale;
@@ -860,8 +861,8 @@ impl MkvPuller {
     /// cue-driven reader. This walks every Cluster in file order — one seek
     /// per cluster, fully sequential reads within it — pulling this track's
     /// blocks and decoding the SPU packets on the fly. A single reader
-    /// thread feeds the channel a batch ahead of consumption, like the
-    /// cue-based path and [`crate::extract`]'s legacy stream.
+    /// thread feeds a channel bounded to two batches, like the cue-based
+    /// path and [`crate::extract`]'s legacy stream.
     pub fn pull_sequential_vobsub(
         &self,
         track_id: u32,
@@ -882,7 +883,7 @@ impl MkvPuller {
         let scan_start = self
             .first_cluster_position
             .unwrap_or(self.segment_data_start);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(2);
         let path = self.path.clone();
         let scale = self.timestamp_scale;
         let file_size = self.file_size;
