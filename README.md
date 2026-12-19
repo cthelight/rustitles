@@ -1,7 +1,8 @@
 # rustitles
 
 Convert **Blu-ray PGS (bitmap) subtitles** in MKV / M2TS / SUP files into
-text-based **SRT** or **ASS** subtitles.
+text-based **SRT** or **ASS** subtitles — or, with `--speech`, transcribe an
+input file's **audio track** into subtitles with Whisper.
 
 PGS subtitles are pre-rendered images (palette-indexed bitmaps with RLE
 compression). `rustitles` decodes them, runs OCR on each glyph object in
@@ -15,6 +16,10 @@ parallel, and emits properly-timed text subtitles.
   track in under a minute.
 - **Fast OCR.** Objects are preprocessed (bounding-box crop, upscale, pad) and
   recognized in parallel across CPU cores with Tesseract.
+- **Speech-to-text built in.** `--speech` decodes the audio track in-binary
+  (symphonia) and transcribes it with whisper.cpp — no Python, no external
+  services. ffmpeg is only used as a fallback for codecs symphonia lacks
+  (AC-3/DTS/Opus/...) or for M2TS inputs.
 
 ## Quick start
 
@@ -23,6 +28,10 @@ cargo build --release
 ./target/release/rustitles "movie.mkv" --list          # show PGS tracks
 ./target/release/rustitles "movie.mkv" -o subs.srt     # convert (auto track)
 ./target/release/rustitles "movie.mkv" -t 6 -f ass     # track 6 -> ASS
+
+# Speech-to-text instead of bitmap OCR:
+./target/release/rustitles "movie.mkv" --speech --list # show audio tracks
+./target/release/rustitles "movie.mkv" --speech -o speech.srt
 ```
 
 A full 73 GB MKV (track 5, 3946 subtitle frames) converts in ~77 s on 12 cores,
@@ -32,20 +41,26 @@ reading only 42.4 MB of the 73,246 MB file.
 
 | Flag | Meaning |
 | --- | --- |
-| `INPUT` | Input file (MKV, M2TS/TS, or SUP) |
-| `--list` | List PGS subtitle tracks and exit |
-| `-t, --track N[,N...]` | Track number(s) to convert (default: auto-pick) |
+| `INPUT` | Input file (MKV, M2TS/TS, SUP, or an audio file with `--speech`) |
+| `--list` | List subtitle tracks (audio tracks with `--speech`) and exit |
+| `-t, --track N[,N...]` | Track number(s) to convert (default: auto-pick). With `--speech`: one audio track |
 | `-o, --output PATH` | Output file (default: `<input>.srt` / `<input>.ass`) |
 | `-f, --format srt\|ass` | Output format (default: `srt`) |
-| `-l, --lang CODE` | Tesseract language code, e.g. `eng`, `deu` (default: `eng`) |
+| `-l, --lang CODE` | Tesseract language code, e.g. `eng`, `deu` (default: from track). With `--speech`: whisper code, e.g. `en`, `de` |
 | `--tessdata DIR` | Traineddata directory (default: auto, see below) |
 | `--start MS` | Start time in milliseconds |
 | `--end MS` | End time in milliseconds (exclusive) |
-| `--workers N` | OCR worker threads (default: CPU count) |
+| `--workers N` | OCR worker threads (default: CPU count). With `--speech`: whisper inference threads |
 | `--min-confidence N` | Drop objects with confidence below N (0-100, default 0) |
 | `--debug-dir DIR` | Dump rendered object PNGs (+ `_ocr.png`) for debugging |
 | `--json` | Print I/O and OCR statistics as JSON |
 | `-v, --verbose` | Verbose progress |
+| `--speech` | Transcribe the input's audio track (Whisper) instead of OCR'ing bitmap subtitles |
+| `--model PATH` | Whisper GGML model file (default: auto-downloaded to the cache dir, see below) |
+| `--model-size SIZE` | Model preset: `tiny`, `base`, `small`, `medium`, `large`, `turbo` (default: `base`) |
+| `--beam N` | Beam search width (default: greedy); slower, slightly more accurate |
+| `--asr-parallel K` | Decode VAD windows with K concurrent workers (default: auto). Each worker holds its own whisper state; model weights stay shared. Only with `--vad` |
+| `--vad` | Voice-activity windowing: decode only speech spans. **Use for audio > ~10 min** — plain long-form decoding drifts (downloads a 0.9 MB model once) |
 
 ### Examples
 
@@ -55,7 +70,79 @@ rustitles movie.mkv -t 5 --start 0 --end 600000 --json
 
 # German subtitles to ASS with 8 workers:
 rustitles movie.mkv -t 3 -l deu -f ass --workers 8
+
+# Transcribe the default audio track (downloads the base model once):
+rustitles movie.mkv --speech -o speech.srt
+
+# German audio, VAD on, centred ASS, second audio track:
+rustitles movie.mkv --speech -t 2 -l deu --vad -f ass
+
+# Movie-length audio: VAD keeps timestamps accurate, turbo model for quality:
+rustitles movie.mkv --speech --vad --model-size turbo -o speech.srt
+
+# A standalone audio file:
+rustitles interview.m4a --speech -l en
 ```
+
+## Speech-to-text (`--speech`)
+
+`--speech` bypasses the bitmap pipeline entirely: it decodes one audio track
+to 16 kHz mono and runs it through [whisper.cpp](https://github.com/ggml-org/whisper.cpp),
+emitting SRT or centred ASS cues.
+
+```
+ MKV / M2TS / WAV / FLAC / MP3 / M4A / OGG ...
+       │
+       ▼  audio demux + decode
+       │   MKV & plain audio files: symphonia (in-binary, pure Rust)
+       │   AC-3/E-AC-3/DTS/TrueHD/Opus or M2TS: ffmpeg subprocess fallback
+       ▼  downmix to mono + windowed-sinc resample to 16 kHz
+ f32 samples  (trimmed in memory to --start/--end)
+       │
+       ▼  whisper.cpp inference (bundled, static build)
+        │   --vad: speech spans decoded in <= 30 s windows (no drift)
+ Utterance segments (start/end ms + text)
+       │
+       ▼  one cue per segment, dedupe repeats, clamp overlaps
+ SRT / ASS
+```
+
+- **Track selection** mirrors the subtitle flow: the default-flagged track,
+  or the only one; pass `--track` when a file has several (one track per run).
+- **Language**: `--lang` (whisper codes: `en`, `de`, `ja`, ...) or the track's
+  own language when omitted; anything Whisper doesn't know is auto-detected.
+- **Models** are resolved as: `--model PATH` → `--model-size` preset
+  (`tiny`/`base`/`small`/`medium`/`large`/`turbo`; `turbo` = large-v3-turbo,
+  near-large quality at ~half the size) → cache dir
+  (`$XDG_CACHE_HOME/rustitles/models`, else `~/.cache/rustitles/models`) →
+  auto-download from the official whisper.cpp repo. The default is
+  `ggml-base.en.bin` for English and `ggml-base.bin` otherwise (~145 MB).
+- **Timing on long audio**: whisper drifts when decoding many minutes in one
+  pass (measured: up to +10 s by the end of a 25-minute episode). `--vad`
+  detects speech spans and decodes them in ≤30 s windows, which keeps
+  timestamps accurate and skips silence; use it for anything over ~10
+  minutes. It fetches the 0.9 MB Silero VAD model once.
+- **Decoding** defaults to greedy; `--beam N` switches to beam search
+  (more accurate, roughly linear in N).
+- **Throughput**: VAD windows decode independently, so `--asr-parallel K`
+  spreads them over K worker threads (auto by default: the `--workers`
+  budget split so each worker keeps ≥ 4 threads). Whisper decoding is
+  memory-bandwidth-bound, so scaling saturates well below core count —
+  measured on a 12-thread laptop, 5 min of audio: 92 s (1 thread) →
+  28 s (8 threads) → 27 s (12), and VAD windowing at 2 workers × 4
+  threads was the fastest config (21 s). **Never set `--workers` above
+  the logical core count**: ggml's threads spin-wait, and oversubscription
+  thrashes catastrophically (measured: 16 threads on 12 CPUs ran >20x
+  slower than 8). Budgets above the core count are clamped automatically.
+  Quantized model variants (`--model` with a `q5_0`/`q8_0` checkpoint)
+  cut bandwidth per token and help further. Note: ggml's parallel
+  reductions aren't bit-reproducible, so borderline words can differ
+  between runs with different `--workers`/`--asr-parallel` values
+  (measured on a 25-min episode: 3 of 478 cues, quality unchanged).
+- **ffmpeg** is optional: only needed for codecs symphonia doesn't decode
+  (typical movie tracks like AC-3/E-AC-3/DTS) and for M2TS/TS inputs. When
+  used, it is piped raw 16 kHz mono float audio over stdout — never
+  re-encoding to intermediate files.
 
 ## How it works
 
@@ -111,8 +198,8 @@ cargo build --release
 ```
 
 The release profile uses `lto = "thin"` and `codegen-units = 1`. The first
-build compiles Tesseract and Leptonica (C/C++ toolchain required); subsequent
-builds are fast.
+build compiles Tesseract, Leptonica, and whisper.cpp (C/C++ toolchain and
+CMake required); subsequent builds are fast.
 
 ```sh
 cargo test          # unit + integration tests (synthetic PGS display sets)
@@ -129,12 +216,21 @@ src/
   ocr/
     mod.rs       OCR engine (parallel thread pool)
     tesseract.rs Tesseract backend + tessdata resolution
+  audio/
+    mod.rs       audio track discovery/selection + symphonia decode loop
+    resample.rs  stateful windowed-sinc resampler to 16 kHz mono
+    ffmpeg.rs    ffmpeg subprocess fallback (decode + track probing)
+  asr/
+    mod.rs       ASR segments -> subtitle events (1:1 cues, dedupe/clamp)
+    whisper.rs   whisper.cpp engine, model/VAD resolution + download
+  mkvpull.rs     MKV metadata (subtitle + audio tracks) and block pulling
   events.rs      event model: duration inference + merge/de-dup
   out/
     srt.rs       SRT writer
-    ass.rs       ASS writer
+    ass.rs       ASS writer (positioned PGS layout / centred ASR layout)
 tests/
   integration.rs synthetic display-set render + pipeline tests
+  audio.rs       ffmpeg-made MKV/M2TS/WAV decode tests + e2e transcription
 ```
 
 ## Roadmap
