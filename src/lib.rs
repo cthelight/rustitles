@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod dvdsub;
 pub mod events;
 pub mod extract;
