@@ -136,16 +136,19 @@ pub fn resolve_vad_model() -> Result<PathBuf> {
     Ok(cached)
 }
 
-/// Download `url` to `dest` atomically (temp file + rename), reporting
-/// progress every 8 MiB.
+/// Download `url` to `dest` atomically (temp file + rename), checking the
+/// byte count against the server's `Content-Length` when it announces one,
+/// reporting progress every 8 MiB.
 fn download(url: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
-    // Clean up a stale temp file from an interrupted earlier run.
-    let _ = std::fs::remove_file(&tmp);
+    // Unique per process: two concurrent rustitles runs must never share
+    // (and interleave into) one partial download.
+    let tmp = PathBuf::from(format!("{}.{}.tmp", dest.display(), std::process::id()));
+    // Clear out temp files from downloads interrupted more than a day ago.
+    remove_stale_tmp(dest);
 
     let mut resp = ureq::get(url)
         .call()
@@ -153,9 +156,23 @@ fn download(url: &str, dest: &Path) -> Result<()> {
     if !resp.status().is_success() {
         bail!("HTTP {} from {url}", resp.status());
     }
+    let expected_len = resp.body().content_length();
+
+    // Remove the temp file on every error path; it is only kept (and then
+    // moved into place) on success.
+    struct TempFile(PathBuf, bool);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut tmp_file = TempFile(tmp, false);
+
     let mut reader = resp.body_mut().as_reader();
-    let mut file = std::fs::File::create(&tmp)
-        .with_context(|| format!("failed to create {}", tmp.display()))?;
+    let mut file = std::fs::File::create(&tmp_file.0)
+        .with_context(|| format!("failed to create {}", tmp_file.0.display()))?;
 
     let mut buf = [0u8; 64 * 1024];
     let mut written = 0u64;
@@ -180,9 +197,58 @@ fn download(url: &str, dest: &Path) -> Result<()> {
     if reported {
         eprintln!();
     }
-    std::fs::rename(&tmp, dest)
-        .with_context(|| format!("failed to move {} to {}", tmp.display(), dest.display()))?;
+    if let Some(expected) = expected_len {
+        if written != expected {
+            bail!("download from {url} was truncated: expected {expected} bytes, got {written}");
+        }
+    }
+    std::fs::rename(&tmp_file.0, dest).with_context(|| {
+        format!(
+            "failed to move {} to {}",
+            tmp_file.0.display(),
+            dest.display()
+        )
+    })?;
+    tmp_file.1 = true;
     Ok(())
+}
+
+/// Remove temp files named `{dest_name}….tmp` whose mtime is older than a
+/// day: leftovers of downloads interrupted by a crash or a kill, from this
+/// or any other pid. Younger files may belong to a concurrent run that is
+/// still writing them, so they are left alone.
+fn remove_stale_tmp(dest: &Path) {
+    const MAX_AGE_SECS: u64 = 24 * 3600;
+    let Some(dir) = dest.parent() else {
+        return;
+    };
+    let Some(name) = dest.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|now| now.as_secs().saturating_sub(MAX_AGE_SECS))
+        .unwrap_or(0);
+    for entry in entries.flatten() {
+        let Ok(fname) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !fname.starts_with(&name) || !fname.ends_with(".tmp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|mtime| mtime.as_secs() < cutoff);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Longest single decode window (ms) in VAD mode. Whisper's native
@@ -844,5 +910,123 @@ mod tests {
         // A real span still survives alongside the degenerate ones.
         let w = vad_windows(&[(500.0, 500.0), (0.0, 2_000.0)], 30_000.0, 3_000.0);
         assert_eq!(w, vec![(0.0, 2_000.0)]);
+    }
+
+    /// Serve exactly one raw HTTP response on a loopback port, then hand
+    /// out its URL. The response is written verbatim, so tests can lie
+    /// about `Content-Length`.
+    fn serve_one(response: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Drain the request up to the end of its headers.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+        format!("http://{addr}/model.bin")
+    }
+
+    fn http_response(content_length: usize, body: &[u8]) -> Vec<u8> {
+        let mut r = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Length: {content_length}\r\n\
+             Connection: close\r\n\r\n"
+        )
+        .into_bytes();
+        r.extend_from_slice(body);
+        r
+    }
+
+    fn tmp_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn download_writes_verified_content() {
+        let dir = std::env::temp_dir().join("rustitles-download-ok");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = b"whisper model bytes".to_vec();
+        let url = serve_one(http_response(body.len(), &body));
+
+        let dest = dir.join("model.bin");
+        download(&url, &dest).expect("download succeeds");
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(tmp_leftovers(&dir).is_empty(), "temp files left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_rejects_truncated_body() {
+        let dir = std::env::temp_dir().join("rustitles-download-trunc");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Announce 64 bytes, send 10, hang up.
+        let url = serve_one(http_response(64, b"0123456789"));
+
+        let dest = dir.join("model.bin");
+        assert!(
+            download(&url, &dest).is_err(),
+            "truncated download must fail"
+        );
+        assert!(!dest.exists(), "no partial file may be moved into place");
+        assert!(
+            tmp_leftovers(&dir).is_empty(),
+            "the partial temp file must be cleaned up"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_stale_tmp_sweeps_only_old_files() {
+        let dir = std::env::temp_dir().join("rustitles-stale-tmp");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("model.bin");
+
+        // A temp file from a run two days ago: swept.
+        let old = dir.join("model.bin.111.tmp");
+        std::fs::write(&old, b"stale").unwrap();
+        let two_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600);
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+
+        // A young temp file (a concurrent download may own it): kept.
+        let fresh = dir.join("model.bin.222.tmp");
+        std::fs::write(&fresh, b"in progress").unwrap();
+        // Unrelated files: kept.
+        let unrelated = dir.join("other.bin.333.tmp");
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        std::fs::write(&dest, b"complete").unwrap();
+
+        remove_stale_tmp(&dest);
+
+        assert!(!old.exists(), "stale temp file should be swept");
+        assert!(fresh.exists(), "young temp file must stay");
+        assert!(unrelated.exists(), "unrelated files must stay");
+        assert!(dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
