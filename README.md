@@ -221,7 +221,19 @@ cargo build --release
 
 The release profile uses `lto = "thin"` and `codegen-units = 1`. The first
 build compiles Tesseract, Leptonica, and whisper.cpp (C/C++ toolchain and
-CMake required); subsequent builds are fast.
+CMake required); subsequent builds are fast. whisper-rs-sys generates the
+whisper.cpp FFI bindings with bindgen at build time, which needs
+**libclang**: Fedora `clang-libs`, Debian/Ubuntu `libclang-dev`, Arch
+`clang`. The first build also downloads the Tesseract/Leptonica sources
+and the English/Turkish tessdata files, so it needs network access.
+
+On a bare Fedora install:
+
+```sh
+sudo dnf install rust cargo gcc gcc-c++ cmake clang-libs
+# plus these for the Vulkan build (--features vulkan):
+sudo dnf install glslc vulkan-headers vulkan-loader-devel
+```
 
 ```sh
 cargo test          # unit + integration tests (synthetic PGS display sets)
