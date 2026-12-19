@@ -61,6 +61,9 @@ reading only 42.4 MB of the 73,246 MB file.
 | `--beam N` | Beam search width (default: greedy); slower, slightly more accurate |
 | `--asr-parallel K` | Decode VAD windows with K concurrent workers (default: auto). Each worker holds its own whisper state; model weights stay shared. Only with `--vad` |
 | `--vad` | Voice-activity windowing: decode only speech spans. **Use for audio > ~10 min** — plain long-form decoding drifts (downloads a 0.9 MB model once) |
+| `--list-gpus` | List the GPUs visible to the Vulkan backend and exit (`--features vulkan` builds) |
+| `--no-gpu` | Force CPU inference with `--speech` (default: GPU when one is usable) |
+| `--gpu-device N` | GPU device index for `--speech` (default: 0, see `--list-gpus`) |
 
 ### Examples
 
@@ -139,6 +142,25 @@ emitting SRT or centred ASS cues.
   reductions aren't bit-reproducible, so borderline words can differ
   between runs with different `--workers`/`--asr-parallel` values
   (measured on a 25-min episode: 3 of 478 cues, quality unchanged).
+- **GPU (Vulkan)**: builds with `--features vulkan` run the whisper model on
+  any Vulkan-capable GPU (NVIDIA/AMD/Intel — no CUDA toolkit needed). Device
+  choice is automatic with graceful degradation: when no GPU is visible, the
+  driver is unusable, or free VRAM is below roughly the model size plus
+  working memory (compute graph, KV cache), it logs why and runs on CPU.
+  `--no-gpu` forces CPU, `--gpu-device N` picks among several GPUs, and
+  `--list-gpus` shows what is visible with free/total memory. On discrete
+  GPUs, `medium` and larger are typically several times faster than CPU
+  (CPU decoding is memory-bandwidth-bound); on integrated GPUs sharing
+  system RAM the win is more modest (measured on a Ryzen iGPU with the
+  base model: ~2.2x). The VAD model always runs on CPU (it
+  is 0.9 MB), and VAD windows decode with a single worker by default on the
+  GPU — concurrent windows serialize on the one device anyway, so extra
+  workers would only duplicate buffers. Like the thread-count effect
+  above, GPU and CPU decoding are not bit-identical (different reduction
+  orders): borderline words, timestamps and segment splits can differ
+  slightly between backends. Note: a `--features vulkan` binary
+  links the Vulkan loader and will not start on systems without
+  `libvulkan.so.1` — hence the opt-in build.
 - **ffmpeg** is optional: only needed for codecs symphonia doesn't decode
   (typical movie tracks like AC-3/E-AC-3/DTS) and for M2TS/TS inputs. When
   used, it is piped raw 16 kHz mono float audio over stdout — never
@@ -205,6 +227,36 @@ CMake required); subsequent builds are fast.
 cargo test          # unit + integration tests (synthetic PGS display sets)
 cargo clippy --all-targets
 ```
+
+### GPU (Vulkan) build
+
+```sh
+cargo build --release --features vulkan   # or: make vulkan
+```
+
+The default build is CPU-only and fully portable. The `vulkan` feature
+statically links ggml's Vulkan backend into the bundled whisper.cpp and
+compiles its compute shaders to SPIR-V at build time, so the build machine
+additionally needs:
+
+- **Vulkan headers + loader (dev)**: Fedora `vulkan-headers vulkan-loader-devel`,
+  Debian/Ubuntu `libvulkan-dev`, Arch `vulkan-icd-loader` (+ headers via
+  `vulkan-headers`), Windows: a [Vulkan SDK](https://vulkan.lunarg.com/) with
+  `VULKAN_SDK` set.
+- **`glslc`** (shader compiler): packaged on Fedora/Debian/Ubuntu/Arch as
+  `glslc`.
+
+The resulting binary needs the Vulkan **loader** (`libvulkan.so.1`) at
+runtime but no GPU-specific libraries; machines without it should use the
+default build. On macOS, Vulkan runs through MoltenVK — the `metal` feature
+of `whisper-rs` is the more native option there.
+
+`make vulkan` builds into its own target directory (`target/vulkan/`) so
+the CPU and GPU flavours stay cached side by side (flipping cargo features
+in a shared target dir recompiles whisper.cpp every time), and
+`make install-vulkan` installs the GPU binary to `$(PREFIX)/bin/rustitles`
+— same name and path as the CPU install, so it replaces it; pick the
+flavour you want on `$PATH`.
 
 ## Project layout
 
