@@ -259,7 +259,9 @@ pub fn select_audio_track<'a>(
     );
 }
 
-/// MPEG-TS sync check: 0x47 every 188 bytes (TS) or every 192 bytes (M2TS).
+/// MPEG-TS sync check: 0x47 every 188 bytes (plain TS), or — for M2TS as
+/// written by Blu-ray/AVCHD recorders — at 4 + 192*n, because every
+/// 188-byte TS packet is preceded by a 4-byte TP_Extra_Header.
 fn is_mpegts(path: &Path) -> Result<bool> {
     let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut buf = [0u8; 192 * 4];
@@ -271,7 +273,7 @@ fn is_mpegts(path: &Path) -> Result<bool> {
         .iter()
         .filter(|b| **b)
         .count();
-    let ts192 = [sync(0), sync(192), sync(384)]
+    let ts192 = [sync(4), sync(196), sync(388)]
         .iter()
         .filter(|b| **b)
         .count();
@@ -616,5 +618,46 @@ mod tests {
         let single = vec![info(1, false)];
         assert_eq!(select_audio_track(&single, None).unwrap().track_id, 1);
         assert!(select_audio_track(&[], None).is_err());
+    }
+
+    /// Write `packets` 188-byte TS packets to `path`, optionally each
+    /// preceded by a 4-byte TP_Extra_Header (the M2TS layout).
+    fn write_ts_packets(path: &Path, packets: usize, m2ts: bool) {
+        let mut data = Vec::new();
+        for i in 0..packets {
+            let mut pkt = [0u8; 188];
+            pkt[0] = 0x47;
+            if m2ts {
+                // TP_Extra_Header: two reserved '01' bits, then a 30-bit
+                // arrival time stamp (27 MHz).
+                let ats = 27_000 * i as u32;
+                data.push(0x40 | ((ats >> 24) & 0x3F) as u8);
+                data.extend_from_slice(&ats.to_be_bytes()[1..]);
+            }
+            data.extend_from_slice(&pkt);
+        }
+        std::fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn is_mpegts_detects_plain_ts_and_m2ts() {
+        let dir = std::env::temp_dir().join("rustitles-is-mpegts-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ts = dir.join("plain.ts");
+        write_ts_packets(&ts, 8, false);
+        assert!(is_mpegts(&ts).unwrap(), "188-byte TS packets");
+
+        // Real M2TS syncs at 4 + 192*n, not 192*n.
+        let m2ts = dir.join("clip.m2ts");
+        write_ts_packets(&m2ts, 8, true);
+        assert!(is_mpegts(&m2ts).unwrap(), "M2TS with TP_Extra_Header");
+
+        let bogus = dir.join("bogus.bin");
+        std::fs::write(&bogus, [0xABu8; 2048]).unwrap();
+        assert!(!is_mpegts(&bogus).unwrap(), "uniform garbage is not TS");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

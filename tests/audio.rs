@@ -165,7 +165,7 @@ fn wav_file_direct_decode() {
 }
 
 #[test]
-fn m2ts_detected_and_decoded_via_ffmpeg() {
+fn ts_detected_and_decoded_via_ffmpeg() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not available");
         return;
@@ -173,7 +173,7 @@ fn m2ts_detected_and_decoded_via_ffmpeg() {
     let dir = tmp_dir("m2ts");
     let ts = make_tone_media(&dir, "tone", &["-c:a", "aac"], "ts");
 
-    let source = AudioSource::open(&ts).expect("M2TS should open");
+    let source = AudioSource::open(&ts).expect("TS should open");
     assert_eq!(source.kind(), rustitles::audio::InputKind::Ts);
     let tracks = source.tracks();
     assert_eq!(tracks.len(), 1);
@@ -184,6 +184,47 @@ fn m2ts_detected_and_decoded_via_ffmpeg() {
     let audio = source
         .decode(track, None, None)
         .expect("TS decodes via ffmpeg");
+    assert_about_2s(audio.samples.len());
+}
+
+/// M2TS as written by Blu-ray/AVCHD recorders: every 188-byte TS packet
+/// is preceded by a 4-byte TP_Extra_Header, so the 0x47 sync byte sits at
+/// 4 + 192*n — not at multiples of 192.
+#[test]
+fn m2ts_tp_extra_header_detected_and_decoded() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
+    let dir = tmp_dir("m2ts-ats");
+    let ts = make_tone_media(&dir, "tone", &["-c:a", "aac"], "ts");
+
+    let raw = std::fs::read(&ts).unwrap();
+    assert_eq!(raw.len() % 188, 0, "ffmpeg TS output is packet aligned");
+    let mut m2ts = Vec::with_capacity(raw.len() / 188 * 192);
+    let mut ats = 0u32;
+    for chunk in raw.chunks(188) {
+        // TP_Extra_Header: reserved '01' bits + 30-bit ATS at 27 MHz,
+        // advanced by 1 ms per packet.
+        ats = ats.wrapping_add(27_000);
+        m2ts.push(0x40 | ((ats >> 24) & 0x3F) as u8);
+        m2ts.extend_from_slice(&ats.to_be_bytes()[1..]);
+        m2ts.extend_from_slice(chunk);
+    }
+    let path = dir.join("tone.m2ts");
+    std::fs::write(&path, m2ts).unwrap();
+
+    let source = AudioSource::open(&path).expect("M2TS should open");
+    assert_eq!(source.kind(), rustitles::audio::InputKind::Ts);
+    let tracks = source.tracks();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].codec.as_deref(), Some("aac"));
+    assert_eq!(tracks[0].language.as_deref(), Some("eng"));
+
+    let track = select_audio_track(tracks, None).expect("single track selects");
+    let audio = source
+        .decode(track, None, None)
+        .expect("M2TS decodes via ffmpeg");
     assert_about_2s(audio.samples.len());
 }
 
