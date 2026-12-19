@@ -1113,25 +1113,29 @@ fn run_batch(
     bins.retain(|b| !b.is_empty());
 
     let (wtx, wrx) = mpsc::channel();
-    let worker_count = bins.len();
     let batch_t0 = Instant::now();
     let mut handles = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     for bin in bins {
         let owned: Vec<PgsCuePoint> = bin.iter().map(|c| (*c).clone()).collect();
         let tx = wtx.clone();
         let scale = cfg.timestamp_scale;
         let track_num = cfg.track_num;
         let worker_path = cfg.path.to_path_buf();
-        handles.push(
-            thread::Builder::new()
-                .name("rustitles-worker".into())
-                .spawn(move || {
-                    let (blocks, bytes, physical, calls, errors) =
-                        run_worker(&worker_path, track_num, scale, owned);
-                    let _ = tx.send((blocks, bytes, physical, calls, errors));
-                })
-                .expect("worker thread spawn"),
-        );
+        match thread::Builder::new()
+            .name("rustitles-worker".into())
+            .spawn(move || {
+                let (blocks, bytes, physical, calls, errors) =
+                    run_worker(&worker_path, track_num, scale, owned);
+                let _ = tx.send((blocks, bytes, physical, calls, errors));
+            }) {
+            Ok(h) => handles.push(h),
+            // A failed spawn must not panic the reader thread: that would
+            // surface as a clean channel close and silently truncate the
+            // subtitles. Report it like a panicking worker and carry on
+            // with the bins that did spawn.
+            Err(e) => errors.push(format!("failed to spawn read worker: {e}")),
+        }
     }
     drop(wtx);
 
@@ -1141,8 +1145,7 @@ fn run_batch(
     let mut bytes = 0u64;
     let mut physical = 0u64;
     let mut read_calls = 0u64;
-    let mut errors: Vec<String> = Vec::new();
-    for _ in 0..worker_count {
+    for _ in 0..handles.len() {
         match wrx.recv() {
             Ok((b, by, phys, calls, e)) => {
                 blocks.extend(b);
@@ -1397,6 +1400,59 @@ fn feed_segments(
             if let Some(ds) = assembler.push(seg) {
                 frames.push(SubtitleFrame::Pgs(ds));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Workers that cannot open the file must report the failure as batch
+    /// errors — never panic the reader thread, which would surface as a
+    /// clean end of stream and silently truncate the subtitles. Also pins
+    /// the spawn/recv bookkeeping: one result received per spawned worker.
+    #[test]
+    fn run_batch_collects_worker_errors_without_panicking() {
+        let missing = std::env::temp_dir().join("rustitles-definitely-missing.mkv");
+        let _ = std::fs::remove_file(&missing);
+        let compression: HashMap<u64, ContentCompAlgo> = HashMap::new();
+        // Two distinct cluster positions -> two groups -> two workers.
+        let cues = vec![
+            PgsCuePoint {
+                time: 0,
+                track_number: 1,
+                cluster_position: 100,
+                relative_position: None,
+            },
+            PgsCuePoint {
+                time: 1_000,
+                track_number: 1,
+                cluster_position: 200,
+                relative_position: None,
+            },
+        ];
+        let cfg = BatchConfig {
+            path: &missing,
+            track_num: 1,
+            format: SubtitleFormat::VobSub,
+            compression: &compression,
+            timestamp_scale: 1,
+            workers: 2,
+        };
+        let mut assembler = DisplaySetAssembler::new();
+        let mut decoder = DvdSubDecoder::new((720, 480));
+        let read = run_batch(&cfg, &cues, &mut assembler, &mut decoder)
+            .expect("unreadable file is a batch error, not a batch failure");
+        assert!(read.frames.is_empty());
+        assert_eq!(
+            read.errors.len(),
+            2,
+            "one error per worker, none lost: {:?}",
+            read.errors
+        );
+        for e in &read.errors {
+            assert!(e.contains("open"), "expected an open failure: {e}");
         }
     }
 }
