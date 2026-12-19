@@ -22,12 +22,28 @@ use rustitles::pipeline::{process_sets, OcrCache, PipelineOptions, DEFAULT_BATCH
              text-based SRT/ASS; with --speech, transcribe an audio track instead"
 )]
 struct Cli {
-    /// Input file (MKV, M2TS/TS, SUP, or an audio file with --speech)
-    input: PathBuf,
+    /// Input file (MKV, M2TS/TS, SUP, or an audio file with --speech).
+    /// Not required for --list-gpus.
+    input: Option<PathBuf>,
 
     /// List subtitle tracks (audio tracks with --speech) and exit
     #[arg(long)]
     list: bool,
+
+    /// List the GPUs visible to the Vulkan backend and exit
+    /// (needs a build with --features vulkan; see README)
+    #[arg(long)]
+    list_gpus: bool,
+
+    /// Force CPU inference for --speech. Default: use a GPU when one
+    /// is visible (vulkan builds only); falls back to CPU automatically
+    /// when no GPU is usable.
+    #[arg(long)]
+    no_gpu: bool,
+
+    /// GPU device index for --speech (default: 0; see --list-gpus)
+    #[arg(long, value_name = "N")]
+    gpu_device: Option<u32>,
 
     /// Track number(s) to convert (comma-separated; default: auto).
     /// With --speech: the audio track to transcribe (single track).
@@ -112,7 +128,8 @@ struct Cli {
     /// Decode VAD windows with K concurrent worker threads (each holds
     /// its own whisper state; model weights stay shared). Default: auto
     /// — split the --workers budget so every worker keeps >= 4 threads.
-    /// Only meaningful with --vad.
+    /// On the GPU backend the default is 1 (windows serialize on the
+    /// device). Only meaningful with --vad.
     #[arg(long, value_name = "K")]
     asr_parallel: Option<usize>,
 
@@ -167,19 +184,28 @@ impl Format {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.list_gpus {
+        return run_list_gpus();
+    }
+
+    let input = cli
+        .input
+        .as_deref()
+        .context("an input file is required (or pass --list-gpus)")?;
+
     if cli.speech {
-        return run_speech(&cli);
+        return run_speech(&cli, input);
     }
 
     let t0 = Instant::now();
     let t_open = Instant::now();
-    let source = Source::open(&cli.input)
-        .with_context(|| format!("failed to open {}", cli.input.display()))?;
+    let source =
+        Source::open(input).with_context(|| format!("failed to open {}", input.display()))?;
     let open_secs = t_open.elapsed().as_secs_f64();
     let tracks = source.tracks();
 
     if cli.list {
-        print_tracks(&cli.input, tracks);
+        print_tracks(input, tracks);
         return Ok(());
     }
 
@@ -245,8 +271,7 @@ fn main() -> Result<()> {
         format!("t{tid}")
     };
 
-    let stem = cli
-        .input
+    let stem = input
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "subtitles".into());
@@ -465,7 +490,7 @@ fn main() -> Result<()> {
     }
     if cli.json {
         let stats = serde_json::json!({
-            "input": cli.input.display().to_string(),
+            "input": input.display().to_string(),
             "tracks": track_ids,
             "display_sets": total_sets,
             "skipped_sets": total_skipped,
@@ -506,16 +531,16 @@ fn main() -> Result<()> {
 /// `--speech`: decode one audio track and transcribe it with whisper.cpp.
 /// Bypasses the bitmap-subtitle pipeline entirely (Source/libpgs), since
 /// audio-only inputs have no PGS/VobSub tracks to extract.
-fn run_speech(cli: &Cli) -> Result<()> {
+fn run_speech(cli: &Cli, input: &Path) -> Result<()> {
     let t0 = Instant::now();
     let t_open = Instant::now();
-    let source = AudioSource::open(&cli.input)
-        .with_context(|| format!("failed to open {}", cli.input.display()))?;
+    let source =
+        AudioSource::open(input).with_context(|| format!("failed to open {}", input.display()))?;
     let open_secs = t_open.elapsed().as_secs_f64();
     let tracks = source.tracks();
 
     if cli.list {
-        print_audio_tracks(&cli.input, tracks);
+        print_audio_tracks(input, tracks);
         return Ok(());
     }
 
@@ -571,8 +596,12 @@ fn run_speech(cli: &Cli) -> Result<()> {
         );
     }
 
+    let gpu_opts = whisper::GpuOptions {
+        enabled: !cli.no_gpu,
+        device: cli.gpu_device.unwrap_or(0) as i32,
+    };
     let t_load = Instant::now();
-    let mut engine = whisper::Engine::load(&model_path)
+    let mut engine = whisper::Engine::load(&model_path, &gpu_opts)
         .with_context(|| format!("failed to load model {}", model_path.display()))?;
     let load_secs = t_load.elapsed().as_secs_f64();
     eprintln!("Loaded model {} in {load_secs:.2}s", model_path.display());
@@ -606,8 +635,7 @@ fn run_speech(cli: &Cli) -> Result<()> {
         bail!("speech recognition produced no text (no speech in the selected range?)");
     }
 
-    let stem = cli
-        .input
+    let stem = input
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "speech".into());
@@ -624,7 +652,7 @@ fn run_speech(cli: &Cli) -> Result<()> {
 
     if cli.json {
         let stats = serde_json::json!({
-            "input": cli.input.display().to_string(),
+            "input": input.display().to_string(),
             "mode": "speech",
             "audio_track": track.track_id,
             "audio_codec": track.codec,
@@ -633,6 +661,7 @@ fn run_speech(cli: &Cli) -> Result<()> {
             "segments": n_segments,
             "cues": cues_written,
             "model": model_path.display().to_string(),
+            "gpu": engine.gpu.as_ref().map(|g| g.name.clone()),
             "vad": vad_path.is_some(),
             "beam": cli.beam.unwrap_or(0),
             "asr_parallel": cli.asr_parallel.unwrap_or(0),
@@ -646,6 +675,34 @@ fn run_speech(cli: &Cli) -> Result<()> {
             "format": cli.format.as_str(),
         });
         println!("{}", serde_json::to_string_pretty(&stats)?);
+    }
+    Ok(())
+}
+
+/// `--list-gpus`: show the GPUs the Vulkan backend can see, in the
+/// numbering `--gpu-device` uses, and exit.
+fn run_list_gpus() -> Result<()> {
+    if !cfg!(feature = "vulkan") {
+        println!(
+            "this build has no Vulkan support; \
+             rebuild with --features vulkan to enable GPU inference"
+        );
+        return Ok(());
+    }
+    let gpus = whisper::list_gpus();
+    if gpus.is_empty() {
+        println!("no Vulkan GPU devices visible (missing or broken Vulkan driver?)");
+        return Ok(());
+    }
+    println!("GPU devices visible to the Vulkan backend:");
+    for g in &gpus {
+        println!(
+            "  gpu {}: {} — {} MiB free of {} MiB",
+            g.index,
+            g.name,
+            g.free_bytes >> 20,
+            g.total_bytes >> 20
+        );
     }
     Ok(())
 }

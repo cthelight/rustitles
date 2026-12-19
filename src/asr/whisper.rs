@@ -252,24 +252,152 @@ fn full_params<'a>(
     params
 }
 
+/// GPU device selection for [`Engine::load`] (`--no-gpu` / `--gpu-device`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuOptions {
+    /// Use a GPU when one is visible (the default; `--no-gpu` clears it).
+    pub enabled: bool,
+    /// Index into the visible-GPU list of [`list_gpus`] (`--gpu-device`).
+    pub device: i32,
+}
+
+/// A GPU visible to ggml's backend registry.
+#[derive(Debug, Clone)]
+pub struct GpuDevice {
+    /// Position in the GPU/IGPU list, matching whisper.cpp's `gpu_device`
+    /// indexing and `--gpu-device` / `--list-gpus` numbering.
+    pub index: usize,
+    pub name: String,
+    pub free_bytes: usize,
+    pub total_bytes: usize,
+}
+
+/// List the GPU devices ggml can see, in the order whisper.cpp numbers
+/// them (registry order; discrete GPUs typically come first). Always
+/// empty in builds without the `vulkan` feature.
+///
+/// Deliberately goes through ggml's backend *registry* rather than the
+/// Vulkan backend's own enumeration (`whisper_rs::vulkan::list_devices`):
+/// backend registration swallows Vulkan init errors, so a machine with a
+/// missing or broken Vulkan driver simply reports no GPUs here instead of
+/// throwing a C++ exception across the FFI boundary and aborting.
+#[cfg(feature = "vulkan")]
+pub fn list_gpus() -> Vec<GpuDevice> {
+    use whisper_rs::whisper_rs_sys as sys;
+
+    let count = unsafe { sys::ggml_backend_dev_count() };
+    let mut gpus = Vec::new();
+    for i in 0..count {
+        let dev = unsafe { sys::ggml_backend_dev_get(i) };
+        let ty = unsafe { sys::ggml_backend_dev_type(dev) };
+        // Same filter as whisper.cpp's whisper_backend_init_gpu().
+        if ty != sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU
+            && ty != sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU
+        {
+            continue;
+        }
+        let name = {
+            // `description` is the human-readable one ("AMD Radeon
+            // Graphics (RADV RENOIR)"); `name` is ggml's internal
+            // backend label ("Vulkan0").
+            let desc = unsafe { sys::ggml_backend_dev_description(dev) };
+            let s = unsafe {
+                if desc.is_null() {
+                    std::ffi::CStr::from_ptr(sys::ggml_backend_dev_name(dev))
+                } else {
+                    std::ffi::CStr::from_ptr(desc)
+                }
+            };
+            s.to_string_lossy().into_owned()
+        };
+        let (mut free, mut total) = (0usize, 0usize);
+        unsafe { sys::ggml_backend_dev_memory(dev, &mut free, &mut total) };
+        gpus.push(GpuDevice {
+            index: gpus.len(),
+            name,
+            free_bytes: free,
+            total_bytes: total,
+        });
+    }
+    gpus
+}
+
+/// CPU-only builds see no GPUs.
+#[cfg(not(feature = "vulkan"))]
+pub fn list_gpus() -> Vec<GpuDevice> {
+    Vec::new()
+}
+
+/// Device memory a model file of `model_bytes` needs: weights plus the
+/// compute graph, KV cache and scratch buffers of a 30 s decode window.
+///
+/// ggml's Vulkan backend only spills to system memory when
+/// `GGML_VK_ALLOW_SYSMEM_FALLBACK` is set, and a failed allocation
+/// mid-load is not a clean error, so [`Engine::load`] checks up front
+/// and falls back to CPU instead. Deliberately generous: under-estimating
+/// risks a hard failure, over-estimating only loses acceleration on
+/// borderline cards.
+fn gpu_required_bytes(model_bytes: u64) -> u64 {
+    model_bytes + model_bytes / 8 + 128 * 1024 * 1024
+}
+
+/// Build the whisper context parameters for a backend choice.
+fn context_params(use_gpu: bool, gpu_device: i32) -> whisper_rs::WhisperContextParameters<'static> {
+    let mut params = whisper_rs::WhisperContextParameters::default();
+    params.use_gpu(use_gpu).gpu_device(gpu_device);
+    params
+}
+
 /// A loaded whisper model plus its inference state.
 pub struct Engine {
     #[allow(dead_code)] // kept alive: the state references the context
     ctx: whisper_rs::WhisperContext,
     state: whisper_rs::WhisperState,
+    /// Set when the model was loaded onto a GPU. Drives the backend
+    /// line in [`Engine::load`], the `--json` stats and the VAD worker
+    /// default (windows serialize on one GPU device).
+    pub gpu: Option<GpuDevice>,
 }
 
 impl Engine {
     /// Load the model and create the inference state.
-    pub fn load(model_path: &Path) -> Result<Self> {
+    ///
+    /// With `gpu.enabled` in a `--features vulkan` build, the model is
+    /// loaded onto the selected GPU when one is visible and has enough
+    /// free memory; every other case (no GPU, too little VRAM, GPU load
+    /// failure) falls back to CPU with an explanatory note, so `--speech`
+    /// keeps working everywhere.
+    pub fn load(model_path: &Path, gpu: &GpuOptions) -> Result<Self> {
         // Route whisper.cpp's internal chatter (decoder scores, seek
         // messages, ...) into the (empty) log facade instead of stderr.
         whisper_rs::install_logging_hooks();
-        let ctx = whisper_rs::WhisperContext::new_with_params(
-            model_path,
-            whisper_rs::WhisperContextParameters::default(),
-        )
-        .with_context(|| {
+
+        let chosen = Self::pick_gpu(model_path, gpu);
+        let use_gpu = chosen.is_some();
+        // Same clamping pick_gpu applied when selecting the device, so
+        // the index we hand whisper.cpp always matches the one checked.
+        let device = gpu.device.max(0);
+        let ctx = if use_gpu {
+            match whisper_rs::WhisperContext::new_with_params(
+                model_path,
+                context_params(true, device),
+            ) {
+                Ok(ctx) => Ok(ctx),
+                Err(e) => {
+                    // The VRAM pre-check covers the common failures;
+                    // this is the safety net for driver quirks and
+                    // allocation patterns we mis-estimate.
+                    eprintln!("warning: GPU model load failed ({e}); retrying on CPU");
+                    whisper_rs::WhisperContext::new_with_params(
+                        model_path,
+                        context_params(false, 0),
+                    )
+                }
+            }
+        } else {
+            whisper_rs::WhisperContext::new_with_params(model_path, context_params(false, 0))
+        };
+        let ctx = ctx.with_context(|| {
             format!(
                 "failed to load whisper model {} (is it a GGML model file?)",
                 model_path.display()
@@ -278,7 +406,69 @@ impl Engine {
         let state = ctx
             .create_state()
             .context("failed to create whisper state")?;
-        Ok(Self { ctx, state })
+        if let Some(g) = &chosen {
+            eprintln!(
+                "ASR backend: Vulkan GPU '{}' ({} MiB free of {} MiB)",
+                g.name,
+                g.free_bytes >> 20,
+                g.total_bytes >> 20
+            );
+        }
+        Ok(Self {
+            ctx,
+            state,
+            gpu: chosen,
+        })
+    }
+
+    /// Decide which visible GPU (if any) should carry the model, logging
+    /// the reason whenever the answer is "none". Mirrors whisper.cpp's
+    /// device numbering: `gpu.device` picks the Nth GPU/IGPU in registry
+    /// order, the same order [`list_gpus`] reports.
+    fn pick_gpu(model_path: &Path, gpu: &GpuOptions) -> Option<GpuDevice> {
+        if !gpu.enabled {
+            return None;
+        }
+        if !cfg!(feature = "vulkan") {
+            // CPU-only build: GPU was never an option, so this stays
+            // quiet (the discovery paths are --list-gpus and the README);
+            // the notes below only fire in vulkan builds, where a GPU
+            // is a real possibility the user should hear about.
+            return None;
+        }
+        let gpus = list_gpus();
+        if gpus.is_empty() {
+            eprintln!("note: no Vulkan GPU visible; using CPU");
+            return None;
+        }
+        let Some(dev) = gpus.iter().find(|g| g.index == gpu.device.max(0) as usize) else {
+            let names: Vec<&str> = gpus.iter().map(|g| g.name.as_str()).collect();
+            eprintln!(
+                "note: no GPU device #{} (visible: {}); using CPU",
+                gpu.device,
+                names.join(", ")
+            );
+            return None;
+        };
+        let model_bytes = match std::fs::metadata(model_path) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                eprintln!("note: cannot stat model file ({e}); using CPU");
+                return None;
+            }
+        };
+        let required = gpu_required_bytes(model_bytes);
+        if dev.free_bytes < required as usize {
+            eprintln!(
+                "note: GPU '{}' has {} MiB free but this model needs ~{} MiB; \
+                 using CPU (a smaller or quantized model would fit)",
+                dev.name,
+                dev.free_bytes >> 20,
+                required >> 20
+            );
+            return None;
+        }
+        Some(dev.clone())
     }
 
     /// Transcribe 16 kHz mono float audio.
@@ -382,11 +572,17 @@ impl Engine {
             .filter(|&(a, b)| b > a)
             .collect();
 
-        // Worker count: keep >= 4 threads per worker (intra-op scaling
-        // collapses below that) and only split when there are enough
-        // windows to keep everyone busy. Never exceed the (already
-        // core-clamped) thread budget — see [`Engine::transcribe`].
-        let auto = if ranges.len() >= 4 && threads >= 8 {
+        // Worker count. On the GPU backend all windows serialize on the
+        // one device and each extra state duplicates KV/compute buffers
+        // in VRAM, so the default is a single worker (an explicit
+        // --asr-parallel still works but rarely helps). On CPU: keep
+        // >= 4 threads per worker (intra-op scaling collapses below
+        // that) and only split when there are enough windows to keep
+        // everyone busy. Never exceed the (already core-clamped) thread
+        // budget — see [`Engine::transcribe`].
+        let auto = if self.gpu.is_some() {
+            1
+        } else if ranges.len() >= 4 && threads >= 8 {
             (threads / 4).clamp(1, 4)
         } else {
             1
@@ -395,6 +591,12 @@ impl Engine {
             .unwrap_or(auto)
             .clamp(1, ranges.len().max(1))
             .min(threads.max(1));
+        if self.gpu.is_some() && workers > 1 {
+            eprintln!(
+                "note: {workers} concurrent workers on one GPU; the device \
+                 serializes the submissions, so this rarely helps"
+            );
+        }
         let per_worker = threads / workers;
         eprintln!(
             "VAD: {} speech span(s) in {} window(s); decoding with {} worker(s) x {} thread(s)",
@@ -607,6 +809,29 @@ mod tests {
             w,
             vec![(0.0, 30_000.0), (30_000.0, 60_000.0), (60_000.0, 70_000.0)]
         );
+    }
+
+    #[test]
+    fn gpu_requirement_exceeds_model_size_but_stays_sane() {
+        let base = 145 * 1024 * 1024;
+        let req = gpu_required_bytes(base);
+        assert!(req > base, "must leave room for KV cache + scratch");
+        // Generous, but not so much that a fitting GPU gets rejected:
+        // within 1.25x model size + 256 MiB.
+        assert!(req < base + base / 4 + 256 * 1024 * 1024);
+        // Monotonic in the model size.
+        assert!(gpu_required_bytes(2 * base) > req);
+    }
+
+    #[test]
+    fn list_gpus_indices_are_sequential() {
+        // Runs in both build flavours: empty without `vulkan`, and on a
+        // GPU machine verifies the enumeration agrees with itself.
+        for (i, g) in list_gpus().iter().enumerate() {
+            assert_eq!(g.index, i);
+            assert!(!g.name.trim().is_empty(), "GPU {i} has an empty name");
+            assert!(g.total_bytes >= g.free_bytes);
+        }
     }
 
     #[test]
