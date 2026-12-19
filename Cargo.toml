@@ -26,6 +26,14 @@ ureq = "3"
 [dev-dependencies]
 ab_glyph = "0.2"
 
+[features]
+# GPU inference through ggml's Vulkan backend (bundled whisper.cpp).
+# Opt-in on purpose: the resulting binary links libvulkan.so.1 and will
+# not start on systems without a Vulkan loader, so the default build
+# stays CPU-only and portable. Building needs Vulkan headers, the
+# loader (dev package) and glslc — see the README.
+vulkan = ["whisper-rs/vulkan", "whisper-rs/raw-api"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
